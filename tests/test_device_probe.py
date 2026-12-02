@@ -1235,6 +1235,57 @@ class ActiveProbeIntegrationTests(unittest.TestCase):
             self.assertEqual(rc_d, 2)
             self.assertEqual(json.loads(buf_d.getvalue())["code"], "CONFIG_INVALID")
 
+    def test_l0_passive_probe_fails_closed_on_alarm_without_proc_mem_or_bare_info(self):
+        self.assertEqual(device_runtime.health_kind("Alarm"), "fatal")
+        self.assertEqual(device_runtime.health_kind("Warning"), "warning")
+
+        smi_trace = self.root / "alarm_smi_trace.log"
+        smi = _make_fake_smi(
+            self.root / "fake-alarm-smi",
+            models={"2": "Ascend950PR"},
+            health={"2": "Alarm\n\tError Code                     : 8C4BA00C"},
+            trace_file=smi_trace,
+        )
+        manager, cfg = self._build_env(
+            gate_code="import json; print(json.dumps({'ok': True}))\n",
+            windowed=False,
+            smi_path=smi,
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+            probe_cfg=None,
+        )
+        with patch.object(device_probe, "run_active_probe") as mock_active:
+            l0 = device_probe.run_passive_probe(
+                "2",
+                workspace_id="ws",
+                config=cfg,
+                device_lock_root=self.device_lock_dir,
+            )
+        self.assertFalse(l0["ok"])
+        self.assertEqual(l0["status"], "BLOCKED_ENV")
+        self.assertEqual(l0["classification"], "device_error")
+        self.assertEqual(l0["health"], "Alarm")
+        self.assertEqual(l0["healthKind"], "fatal")
+        self.assertTrue(l0["retryable"])
+        mock_active.assert_not_called()
+        calls = smi_trace.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls, ["info -m", "info -t health -i 2"])
+        self.assertFalse(any("proc-mem" in c or c == "info" for c in calls))
+
+        from io import StringIO
+        smi_trace.unlink()
+        with patch("agent_gates.cli.ExecutionManager", return_value=manager):
+            buf = StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(["probe-devices", "--workspace", "ws", "--adapter", "mock-npu", "--json"])
+        self.assertEqual(rc, 1, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "BLOCKED_ENV")
+        self.assertEqual(out["devices"][0]["passiveProbe"]["classification"], "device_error")
+        self.assertEqual(
+            smi_trace.read_text(encoding="utf-8").splitlines(),
+            ["info -m", "info -t health -i 2"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

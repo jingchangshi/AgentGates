@@ -818,7 +818,10 @@ def health_kind(value: object) -> str:
     token = re.sub(r"[^A-Za-z_]+", "_", str(value).strip()).strip("_").upper()
     if token in {"OK", "NORMAL", "HEALTHY", "GOOD"}:
         return "ok"
+    if token in {"WARN", "WARNING"}:
+        return "warning"
     if token in {
+        "ALARM",
         "ERROR", "FAULT", "FAULTY", "FAIL", "FAILED", "OFFLINE", "DOWN",
         "CRITICAL", "UNHEALTHY", "ABNORMAL", "NOT_OK", "NOTOK",
     }:

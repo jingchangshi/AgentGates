@@ -253,14 +253,15 @@ def run_passive_probe(
         health = device_runtime.probe_device_health(npu_id, timeout, smi_runner=smi_runner)
         base["health"] = health.get("healthValue")
         base["healthKind"] = health.get("healthKind")
-        if not health.get("ok") or health.get("healthKind") == "fatal":
+        h_kind = str(health.get("healthKind") or "").strip().lower()
+        h_val = str(health.get("healthValue") or "").strip().upper()
+        is_fatal_health = h_kind in {"fatal", "alarm"} or h_val == "ALARM"
+        if not health.get("ok") or is_fatal_health:
             err = str(
                 health.get("error")
                 or f"device health reports {health.get('healthValue')!r} for NPU {npu_id}"
             )
-            classification = (
-                "device_error" if health.get("healthKind") == "fatal" else "probe_unavailable"
-            )
+            classification = "device_error" if is_fatal_health else "probe_unavailable"
             base.update(
                 classification=classification,
                 retryable=True,
