@@ -702,6 +702,80 @@ class DeviceSelectionTests(ExecutionFixture):
                           .status.device_id)
         self.assertIsNone(manager.store.read_status(status.execution_id)["deviceId"])
 
+    def _dual_workspace_manager(self, *, global_devices=None, ws_devices=None, other_devices=None):
+        pack = self.root / "adapters/test-npu"
+        pack.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schemaVersion": 1, "id": "test-npu", "version": "1",
+            "files": {},
+            "permissions": {"sourceWrite": False, "hostExecution": True},
+            "recipes": [{"id": "npu.run", "cwd": "source", "timeout": 60,
+                         "argv": [PYTHON, "-I", "-c", "print(1)"]}],
+            "gates": [{"id": "npu", "recipeId": "npu.run",
+                       "gateType": "deterministic-test",
+                       "observationChecks": {"exitCodeZero": True}}],
+        }
+        (pack / "manifest.json").write_text(json.dumps(manifest))
+        ws_main = {"source_root": str(self.source), "adapters": ["test-npu"]}
+        if ws_devices:
+            ws_main.update(ws_devices)
+        ws_other = {"source_root": str(self.source), "adapters": ["test-npu"]}
+        if other_devices:
+            ws_other.update(other_devices)
+        body = {
+            "schema_version": 1,
+            "state_root": str(self.root / "state"),
+            "evidence_root": str(self.root / "evidence"),
+            "adapters": {"test-npu": {}},
+            "workspaces": {"ail": ws_main, "other": ws_other},
+            "worker": {"backend": "systemd", "max_concurrent": 2, "python": PYTHON},
+        }
+        if global_devices:
+            body["devices"] = global_devices
+        cfg = from_mapping(body, path=self.root / "config.toml")
+        return ExecutionManager(cfg, registry=Registry(self.root / "adapters"),
+                                systemd=self.systemd)
+
+    def test_workspace_device_policy_locks_ail_to_card2_without_changing_other(self):
+        # Mirrors host config: global default is Card 1, global allowed omitted,
+        # workspace `ail` locked to Card 2, `other` keeps global default Card 1.
+        manager = self._dual_workspace_manager(
+            global_devices={"default_npu_device": 1},
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+        )
+        self.assertEqual(manager._device_for("ail", "test-npu", None), "2")
+        self.assertEqual(manager._device_for("ail", "test-npu", "2"), "2")
+        self.assertEqual(manager._device_for("other", "test-npu", None), "1")
+        for forbidden in ("0", "1", "3"):
+            with self.assertRaises(api.APIError) as caught:
+                manager._device_for("ail", "test-npu", forbidden)
+            self.assertIs(caught.exception.code, api.ErrorCode.DEVICE_NOT_AUTHORIZED)
+            with self.assertRaises(api.APIError) as submit_err:
+                manager.submit(api.ExecutionRequest(
+                    workspace="ail", adapter="test-npu", gates=["npu"], device_id=forbidden
+                ))
+            self.assertIs(submit_err.exception.code, api.ErrorCode.DEVICE_NOT_AUTHORIZED)
+        self.assertEqual(self.systemd.started, [])
+
+    def test_workspace_and_global_device_constraints_intersect(self):
+        manager = self._dual_workspace_manager(
+            global_devices={"allowed_npu_devices": [0, 1, 2], "default_npu_device": 1},
+            ws_devices={"allowed_npu_devices": [2]},
+        )
+        # Global default 1 is excluded by workspace, so workspace selects Card 2.
+        self.assertEqual(manager._device_for("ail", "test-npu", None), "2")
+        # Global exclusion still blocks a card even if workspace lists it.
+        manager2 = self._dual_workspace_manager(
+            global_devices={"allowed_npu_devices": [0, 1], "default_npu_device": 1},
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+        )
+        with self.assertRaises(api.APIError) as caught:
+            manager2._device_for("ail", "test-npu", None)
+        self.assertIs(caught.exception.code, api.ErrorCode.DEVICE_NOT_AUTHORIZED)
+        with self.assertRaises(api.APIError) as caught2:
+            manager2._device_for("ail", "test-npu", "2")
+        self.assertIs(caught2.exception.code, api.ErrorCode.DEVICE_NOT_AUTHORIZED)
+
     def test_recovery_refuses_a_device_request_whose_receipt_names_no_card(self):
         """A signed host-only receipt cannot complete a run that drives a card."""
         config = self.host_only_npu_config(allowed_npu_devices=[0, 1, 2])

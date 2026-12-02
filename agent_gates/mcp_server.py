@@ -313,7 +313,7 @@ def build_server():
                     "gate(s) not permitted for workspace " + repr(payload.workspace)
                     + ": " + ", ".join(denied)
                 )
-        device_id = manager._device_for(payload.adapter, None)
+        device_id = manager._device_for(payload.workspace, payload.adapter, None)
         import os
         had_smi = "AGENT_GATES_SMI_COMMAND" in os.environ
         prev_smi = os.environ.get("AGENT_GATES_SMI_COMMAND")

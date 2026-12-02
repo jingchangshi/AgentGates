@@ -11,6 +11,7 @@ from .api_types import APIError, ExecutionRequest, VerificationRequirement, json
 from .config import ConfigError
 from .docker_quarantine import QUARANTINED_ADAPTERS, QUARANTINED_GATES
 from .execution import ExecutionManager
+from .failover import parse_device_pool_arg, run_pool
 from .verify_requirements import verify_requirements
 
 
@@ -18,7 +19,8 @@ def parser():
     root = argparse.ArgumentParser(prog="agent-gates")
     subcommands = root.add_subparsers(dest="command", required=True)
     for name in ("list", "doctor", "run", "report", "verify",
-                 "submit", "status", "wait", "cancel", "verify-requirements"):
+                 "submit", "status", "wait", "cancel", "verify-requirements",
+                 "run-pool"):
         command = subcommands.add_parser(name)
         command.add_argument("--json", action="store_true", help="print structured JSON")
         command.add_argument("--evidence-root", type=Path, help="local private evidence directory")
@@ -62,6 +64,17 @@ def parser():
             command.add_argument("--run-id", required=True)
             command.add_argument("--target")
             command.add_argument("--candidate")
+        if name == "run-pool":
+            command.add_argument("--workspace", required=True)
+            command.add_argument("--adapter", required=True)
+            command.add_argument("--gate", action="append", required=True)
+            command.add_argument("--device-pool", help="comma-separated authorized NPU device IDs")
+            command.add_argument("--deadline-seconds", type=float, default=1800.0)
+            command.add_argument("--poll-interval", type=float, default=1.0)
+            command.add_argument("--request-id-prefix")
+            command.add_argument("--target")
+            command.add_argument("--candidate")
+            command.add_argument("--verify-requirements", action="store_true")
     return root
 
 
@@ -73,7 +86,7 @@ def main(argv=None):
     # Asynchronous verbs resolve machine parameters from the local
     # configuration and delegate to the worker; they must not construct an
     # Engine, which would run gates in this process.
-    if args.command in {"submit", "status", "wait", "cancel", "verify-requirements"}:
+    if args.command in {"submit", "status", "wait", "cancel", "verify-requirements", "run-pool"}:
         return _async_command(args)
     try:
         if args.command == "list":
@@ -198,6 +211,22 @@ def _async_command(args):
             return _emit(result, args)
         if args.command == "cancel":
             return _emit(manager.cancel(args.execution_id), args)
+        if args.command == "run-pool":
+            pool = parse_device_pool_arg(args.device_pool)
+            result = run_pool(
+                manager,
+                workspace=args.workspace,
+                adapter=args.adapter,
+                gates=args.gate,
+                device_pool=pool,
+                deadline_seconds=args.deadline_seconds,
+                poll_interval=args.poll_interval,
+                request_id_prefix=args.request_id_prefix,
+                target=args.target,
+                candidate=args.candidate,
+                verify=args.verify_requirements,
+            )
+            return _emit(result, args, status_ok=(result["status"] == "PASS"))
         requirement = VerificationRequirement(workspace=args.workspace, adapter=args.adapter,
                                               required_gates=args.gate, run_id=args.run_id,
                                               target=args.target, candidate=args.candidate)

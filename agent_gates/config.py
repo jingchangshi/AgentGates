@@ -143,13 +143,23 @@ def _canonical_file(value, field):
 class Workspace:
     """One registered source tree and the machine resources it may use."""
 
-    __slots__ = ("id", "source_root", "adapters", "allowed_gates")
+    __slots__ = ("id", "source_root", "adapters", "allowed_gates",
+                 "allowed_npu_devices", "default_npu_device")
 
-    def __init__(self, identifier, source_root, adapters, allowed_gates):
+    def __init__(self, identifier, source_root, adapters, allowed_gates,
+                 allowed_npu_devices=None, default_npu_device=None):
         self.id = identifier
         self.source_root = source_root
         self.adapters = adapters
         self.allowed_gates = allowed_gates
+        self.allowed_npu_devices = allowed_npu_devices
+        self.default_npu_device = default_npu_device
+
+    def permits_device(self, device_id):
+        """Whether this workspace allows one device id (when restricted)."""
+        if self.allowed_npu_devices is None:
+            return True
+        return int(device_id) in self.allowed_npu_devices
 
     def __repr__(self):
         return f"Workspace({self.id!r}, {str(self.source_root)!r})"
@@ -323,7 +333,12 @@ def from_mapping(raw, *, path=None):
             raise ConfigError(field, "workspace id must match [a-z][a-z0-9-]{0,63}")
         if not isinstance(body, dict):
             raise ConfigError(field, "must be a table")
-        _check_unknown_keys(body, ("source_root", "adapters", "allowed_gates"), field)
+        _check_unknown_keys(
+            body,
+            ("source_root", "adapters", "allowed_gates",
+             "allowed_npu_devices", "default_npu_device"),
+            field,
+        )
         source_root = _canonical_directory(_require(body, "source_root", f"{field}.source_root"),
                                            f"{field}.source_root")
         adapters_raw = _require(body, "adapters", f"{field}.adapters")
@@ -354,7 +369,44 @@ def from_mapping(raw, *, path=None):
                 if gate_id in allowed_gates:
                     raise ConfigError(entry, "duplicate gate id")
                 allowed_gates.add(gate_id)
-        workspaces[workspace_id] = Workspace(workspace_id, source_root, tuple(adapters), allowed_gates)
+        ws_allowed_raw = body.get("allowed_npu_devices")
+        ws_allowed_devices = None
+        if ws_allowed_raw is not None:
+            if not isinstance(ws_allowed_raw, list) or not ws_allowed_raw:
+                raise ConfigError(
+                    f"{field}.allowed_npu_devices",
+                    "must be a nonempty list of device ids when present",
+                )
+            seen_devices = []
+            for index, device in enumerate(ws_allowed_raw):
+                entry = f"{field}.allowed_npu_devices[{index}]"
+                if type(device) is not int or device < 0 or device >= 64:
+                    raise ConfigError(entry, "must be an integer device id between 0 and 63")
+                if device not in seen_devices:
+                    seen_devices.append(device)
+            ws_allowed_devices = tuple(seen_devices)
+        ws_default_raw = body.get("default_npu_device")
+        ws_default_device = None
+        if ws_default_raw is not None:
+            if type(ws_default_raw) is not int or ws_default_raw < 0 or ws_default_raw >= 64:
+                raise ConfigError(
+                    f"{field}.default_npu_device",
+                    "must be an integer device id between 0 and 63",
+                )
+            ws_default_device = ws_default_raw
+            if ws_allowed_devices is not None and ws_default_device not in ws_allowed_devices:
+                raise ConfigError(
+                    f"{field}.default_npu_device",
+                    f"must also appear in {field}.allowed_npu_devices",
+                )
+        workspaces[workspace_id] = Workspace(
+            workspace_id,
+            source_root,
+            tuple(adapters),
+            allowed_gates,
+            allowed_npu_devices=ws_allowed_devices,
+            default_npu_device=ws_default_device,
+        )
 
     adapters_raw = _require(raw, "adapters", "adapters")
     if not isinstance(adapters_raw, dict) or not adapters_raw:
@@ -455,11 +507,21 @@ def from_mapping(raw, *, path=None):
         raise ConfigError("devices.smi_command", "must be a nonempty string")
     devices = Devices(allowed, default_device, exclusive_raw, smi)
 
+    def _workspace_payload(ws):
+        item = {
+            "source_root": str(ws.source_root),
+            "adapters": list(ws.adapters),
+            "allowed_gates": sorted(ws.allowed_gates) if ws.allowed_gates else None,
+        }
+        if ws.allowed_npu_devices is not None:
+            item["allowed_npu_devices"] = list(ws.allowed_npu_devices)
+        if ws.default_npu_device is not None:
+            item["default_npu_device"] = ws.default_npu_device
+        return item
+
     payload = {
         "schema_version": schema_version,
-        "workspaces": {key: {"source_root": str(ws.source_root), "adapters": list(ws.adapters),
-                             "allowed_gates": sorted(ws.allowed_gates) if ws.allowed_gates else None}
-                       for key, ws in workspaces.items()},
+        "workspaces": {key: _workspace_payload(ws) for key, ws in workspaces.items()},
         "adapters": {key: {"env_file": str(ad.env_file) if ad.env_file else None}
                      for key, ad in adapters.items()},
         "worker": {"backend": worker.backend, "max_concurrent": worker.max_concurrent,

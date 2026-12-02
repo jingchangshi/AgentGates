@@ -34,6 +34,7 @@ from .source_identity import snapshot
 # open until a compiler finishes; callers poll instead.
 DEFAULT_WAIT_SECONDS = 15.0
 MAX_WAIT_SECONDS = 60.0
+_UNSET = object()
 
 
 def _terminal(state) -> bool:
@@ -146,27 +147,53 @@ class ExecutionManager:
             raise api.APIError(api.ErrorCode.INVALID_REQUEST, str(exc)) from None
         return workspace, manifest, ordered, binding
 
-    def _device_for(self, adapter_id: str, requested_device):
+    def _effective_allowed_devices(self, workspace_id: str | None) -> tuple[object, set[str] | None]:
+        workspace = None
+        if workspace_id is not None:
+            try:
+                workspace = self.config.workspace(workspace_id)
+            except ConfigError as exc:
+                raise api.APIError(api.ErrorCode.UNKNOWN_WORKSPACE, str(exc),
+                                   field=exc.field) from None
+        global_allowed = self.config.devices.allowed
+        ws_allowed = (
+            {str(d) for d in workspace.allowed_npu_devices}
+            if workspace is not None and workspace.allowed_npu_devices is not None
+            else None
+        )
+        if global_allowed is not None and ws_allowed is not None:
+            effective = set(global_allowed) & ws_allowed
+        elif ws_allowed is not None:
+            effective = set(ws_allowed)
+        elif global_allowed is not None:
+            effective = set(global_allowed)
+        else:
+            effective = None
+        return workspace, effective
+
+    def _device_for(self, first: str, second=None, third=_UNSET, *, workspace_id: str | None = None):
         """Choose the NPU device a request will use.
+
+        Accepts either ``_device_for(workspace_id, adapter_id, requested_device)``
+        or the legacy 2-arg ``_device_for(adapter_id, requested_device)``.
 
         A card another job is running on is still a card this gate may use, so
         nothing here refuses for occupancy: sharing is the normal case on a
         shared machine, and a refusal on that basis would block legitimate
         work for reasons that have nothing to do with the code under test.
 
-        The configuration may NARROW the set (`devices.allowed_npu_devices`)
-        and may demand a quiet card (`devices.require_exclusive_device`). Both
-        are optional; with neither set, every device is available and the
-        selection is deterministic so a receipt keeps describing a
-        reproducible machine state.
-
-        A caller may name one card explicitly. It is canonicalised and then
-        checked against the SAME allowlist configuration uses, so explicit
-        selection cannot widen what the operator authorized. Omitting it keeps
-        the deterministic default. A non-device Adapter still gets no card:
-        its profile never required one, and an id passed to it is ignored just
-        as the Engine ignores one it has no variable for.
+        Both global `[devices]` and per-workspace constraints are enforced.
         """
+        if third is not _UNSET:
+            workspace_id = first
+            adapter_id = second
+            requested_device = third
+        else:
+            adapter_id = first
+            requested_device = second
+
+        workspace, effective_allowed = self._effective_allowed_devices(workspace_id)
+
         if requested_device is not None:
             device = str(requested_device)
             if not re.fullmatch(r"[0-9]+", device):
@@ -189,9 +216,41 @@ class ExecutionManager:
                     "device " + device + " is excluded by devices.allowed_npu_devices",
                     field="devices.allowed_npu_devices",
                     details={"allowed": sorted(self.config.devices.allowed or [])})
+            if workspace is not None and not workspace.permits_device(device):
+                raise api.APIError(
+                    api.ErrorCode.DEVICE_NOT_AUTHORIZED,
+                    f"device {device} is excluded by workspaces.{workspace.id}.allowed_npu_devices",
+                    field=f"workspaces.{workspace.id}.allowed_npu_devices",
+                    details={"allowed": [str(d) for d in workspace.allowed_npu_devices or ()]})
             return device
         if not adapter_id.endswith("-npu"):
             return None
+        if effective_allowed is not None and not effective_allowed:
+            raise api.APIError(
+                api.ErrorCode.DEVICE_NOT_AUTHORIZED,
+                f"no NPU device satisfies both global devices and workspaces.{workspace.id} constraints",
+                field=f"workspaces.{workspace.id}.allowed_npu_devices" if workspace else "devices.allowed_npu_devices",
+                details={"allowed": []})
+        if workspace is not None and workspace.default_npu_device is not None:
+            candidate = str(workspace.default_npu_device)
+            if not self.config.devices.permits(candidate):
+                raise api.APIError(
+                    api.ErrorCode.DEVICE_NOT_AUTHORIZED,
+                    f"workspace default device {candidate} is excluded by devices.allowed_npu_devices",
+                    field="devices.allowed_npu_devices",
+                    details={"allowed": sorted(self.config.devices.allowed or [])})
+            if not workspace.permits_device(candidate):
+                raise api.APIError(
+                    api.ErrorCode.DEVICE_NOT_AUTHORIZED,
+                    f"workspace default device {candidate} is excluded by workspaces.{workspace.id}.allowed_npu_devices",
+                    field=f"workspaces.{workspace.id}.allowed_npu_devices",
+                    details={"allowed": [str(d) for d in workspace.allowed_npu_devices or ()]})
+            return candidate
+        if workspace is not None and workspace.allowed_npu_devices is not None:
+            global_default = self.config.devices.default_device
+            if global_default is not None and global_default in effective_allowed:
+                return global_default
+            return sorted(effective_allowed, key=int)[0]
         return self.config.devices.select()
 
     @staticmethod
@@ -218,7 +277,9 @@ class ExecutionManager:
         workspace, manifest, ordered, binding = self._resolve(
             request.workspace, request.adapter, list(request.gates),
             request.target, request.candidate)
-        resolved_device = self._device_for(request.adapter, request.device_id)
+        resolved_device = self._device_for(
+            request.workspace, request.adapter, request.device_id
+        )
         # Whether this execution will actually bind the card. A device Adapter
         # may also ship host-only recipes (`"device": "none"`), and the Engine
         # records `authorizedDeviceId` only for a gate that drives the card. The

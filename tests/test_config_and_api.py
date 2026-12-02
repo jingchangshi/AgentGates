@@ -619,3 +619,69 @@ def test_unknown_config_fields_report_exact_dotted_field(machine):
             load_text(machine, text)
         assert caught.value.field == expected_field
         assert "unknown" in caught.value.reason
+
+
+def test_workspace_device_policy_parsing_and_digest_preservation(machine):
+    base = load_text(machine, minimal(machine))
+    assert base.workspaces["ascend"].allowed_npu_devices is None
+    assert base.workspaces["ascend"].default_npu_device is None
+    legacy_payload = {
+        "schema_version": 1,
+        "workspaces": {
+            "ascend": {
+                "source_root": str((machine / "source").resolve()),
+                "adapters": ["ascendnpu-ir"],
+                "allowed_gates": None,
+            }
+        },
+        "adapters": {
+            "ascendnpu-ir": {"env_file": str((machine / "env.sh").resolve())}
+        },
+        "worker": {
+            "backend": "systemd",
+            "max_concurrent": 2,
+            "python": str(Path(sys.executable).resolve()),
+            "start_timeout_seconds": 60,
+        },
+        "devices": {
+            "allowed": None,
+            "default": None,
+            "require_exclusive": False,
+            "smi_command": "npu-smi",
+        },
+    }
+    assert base.config_digest == cfg._digest(legacy_payload)
+
+    # Adding another workspace without device fields preserves existing workspace properties;
+    # explicit None/omitted workspace device fields keep identical digest to baseline.
+    text_with_ws_policy = minimal(machine).replace(
+        'adapters = ["ascendnpu-ir"]',
+        'adapters = ["ascendnpu-ir"]\nallowed_npu_devices = [2, 3]\ndefault_npu_device = 2',
+    )
+    scoped = load_text(machine, text_with_ws_policy)
+    assert scoped.workspaces["ascend"].allowed_npu_devices == (2, 3)
+    assert scoped.workspaces["ascend"].default_npu_device == 2
+    assert scoped.workspaces["ascend"].permits_device(2) is True
+    assert scoped.workspaces["ascend"].permits_device(1) is False
+    assert scoped.config_digest != base.config_digest
+
+
+def test_workspace_device_policy_validation_rejects_bad_values(machine):
+    bad_cases = [
+        ('allowed_npu_devices = []', "workspaces.ascend.allowed_npu_devices"),
+        ('allowed_npu_devices = ["2"]', "workspaces.ascend.allowed_npu_devices[0]"),
+        ('allowed_npu_devices = [true]', "workspaces.ascend.allowed_npu_devices[0]"),
+        ('allowed_npu_devices = [64]', "workspaces.ascend.allowed_npu_devices[0]"),
+        ('default_npu_device = "2"', "workspaces.ascend.default_npu_device"),
+        ('default_npu_device = true', "workspaces.ascend.default_npu_device"),
+        ('default_npu_device = -1', "workspaces.ascend.default_npu_device"),
+        ('allowed_npu_devices = [2]\ndefault_npu_device = 1', "workspaces.ascend.default_npu_device"),
+    ]
+    for snippet, expected_field in bad_cases:
+        text = minimal(machine).replace(
+            'adapters = ["ascendnpu-ir"]',
+            f'adapters = ["ascendnpu-ir"]\n{snippet}',
+        )
+        with pytest.raises(cfg.ConfigError) as caught:
+            load_text(machine, text)
+        assert caught.value.field == expected_field
