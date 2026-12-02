@@ -97,6 +97,19 @@ class AilNpuManifestAndParityTests(unittest.TestCase):
             self.assertEqual(rec.device_window, 60.0, rid)
             self.assertIn(75, rec.blocked_exit_codes, rid)
 
+        mk_rec = manifest.resolve_recipe("ail-npu.megakernel", ROOT)
+        self.assertEqual(mk_rec.timeout, 1800.0)
+        self.assertEqual(mk_rec.argv[mk_rec.argv.index("--timeout") + 1], "1500")
+
+        gdn_rec = manifest.resolve_recipe("ail-npu.gdn", ROOT)
+        self.assertEqual(gdn_rec.timeout, 1500.0)
+        self.assertEqual(gdn_rec.argv[gdn_rec.argv.index("--timeout") + 1], "1200")
+
+        for rid in manifest.recipes:
+            rec = manifest.resolve_recipe(rid, ROOT)
+            inner_timeout = float(rec.argv[rec.argv.index("--timeout") + 1])
+            self.assertGreaterEqual(rec.timeout - inner_timeout, 60.0, rid)
+
         with tempfile.TemporaryDirectory() as td:
             copy_pack = Path(td) / "ail-npu"
             shutil.copytree(AIL_PACK, copy_pack, ignore=shutil.ignore_patterns("env.sh", "__pycache__"))

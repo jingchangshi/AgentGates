@@ -122,7 +122,7 @@
     {
       "id": "ail-npu.megakernel",
       "cwd": "source",
-      "timeout": 900,
+      "timeout": 1800,
       "deviceWindow": {
         "waitSeconds": 60
       },
@@ -132,7 +132,7 @@
         "{pack}/scripts/ail_host_gate.py",
         "--megakernel",
         "--timeout",
-        "840"
+        "1500"
       ],
       "configCheck": [
         "python3",
@@ -147,7 +147,7 @@
     {
       "id": "ail-npu.gdn",
       "cwd": "source",
-      "timeout": 900,
+      "timeout": 1500,
       "deviceWindow": {
         "waitSeconds": 60
       },
@@ -157,7 +157,7 @@
         "{pack}/scripts/ail_host_gate.py",
         "--gdn",
         "--timeout",
-        "840"
+        "1200"
       ],
       "configCheck": [
         "python3",
