@@ -87,25 +87,38 @@ class ExecutionManager:
 
     # ── validation ──────────────────────────────────────────────────────────
 
-    def _resolve_source(self, workspace, requested_source: str | None = None) -> Path:
+    @staticmethod
+    def _requested_source(source_root=None, source=None):
+        if source_root is not None and source is not None:
+            if os.path.realpath(str(source_root)) != os.path.realpath(str(source)):
+                raise api.APIError(
+                    api.ErrorCode.INVALID_REQUEST,
+                    "conflicting source and source_root parameters",
+                    field="source_root",
+                )
+            return source_root
+        return source_root if source_root is not None else source
+
+    def _resolve_source(self, workspace, requested_source) -> Path:
         try:
-            return resolve_workspace_source(workspace.source_root, requested_source)
+            return resolve_workspace_source(
+                workspace.source_root,
+                requested_source,
+                allow_worktrees=workspace.allow_worktrees,
+            )
         except (OSError, ValueError) as exc:
             raise api.APIError(
-                api.ErrorCode.INVALID_REQUEST,
-                str(exc),
-                field="source",
+                api.ErrorCode.INVALID_REQUEST, str(exc), field="source_root"
             ) from None
 
     def _resolve(self, workspace_id: str, adapter_id: str, gates: list,
-                 target=None, candidate=None, source=None):
+                 target=None, candidate=None, source_root=None, source=None):
         """Validate a request against the registry, refusing with stable codes."""
         try:
             workspace = self.config.workspace(workspace_id)
         except ConfigError as exc:
             raise api.APIError(api.ErrorCode.UNKNOWN_WORKSPACE, str(exc),
                                field=exc.field) from None
-        effective_source = self._resolve_source(workspace, source)
         try:
             manifest = self.registry.get(adapter_id)
         except (ManifestError, OSError, ValueError) as exc:
@@ -132,6 +145,8 @@ class ExecutionManager:
                     "gate(s) not permitted for workspace " + repr(workspace_id) + ": "
                     + ", ".join(denied),
                     details={"allowed": sorted(workspace.allowed_gates)})
+        req_source = self._requested_source(source_root, source)
+        effective_source = self._resolve_source(workspace, req_source)
         # Gate dependencies are resolved by the manifest, so asking for only the
         # dependent gate silently runs its prerequisites too. That is correct for
         # execution, and the receipt records them, so verify_requirements can
@@ -156,7 +171,7 @@ class ExecutionManager:
                 target=target, candidate=candidate)
         except dynamic_target.TargetRequestError as exc:
             raise api.APIError(api.ErrorCode.INVALID_REQUEST, str(exc)) from None
-        return workspace, manifest, ordered, binding
+        return workspace, manifest, ordered, binding, effective_source
 
     def _effective_allowed_devices(self, workspace_id: str | None) -> tuple[object, set[str] | None]:
         workspace = None
@@ -290,10 +305,10 @@ class ExecutionManager:
         worker can never run a request the store does not describe.
         """
         self.store.initialize()
-        workspace, manifest, ordered, binding = self._resolve(
+        workspace, manifest, ordered, binding, effective_source = self._resolve(
             request.workspace, request.adapter, list(request.gates),
-            request.target, request.candidate, source=request.source)
-        effective_source = self._resolve_source(workspace, request.source)
+            request.target, request.candidate,
+            source_root=request.source_root, source=request.source)
         resolved_device = self._device_for(
             request.workspace, request.adapter, request.device_id
         )
@@ -420,6 +435,7 @@ class ExecutionManager:
                 "requestId": request.request_id,
                 "target": request.target,
                 "candidate": request.candidate,
+                "sourceRoot": str(effective_source),
                 # The card this execution is bound to. The Engine records the
                 # same id as authorizedDeviceId in the receipt, and the adapter
                 # receives it through its device variable.
@@ -503,6 +519,7 @@ class ExecutionManager:
             exit_reason=status.get("exitReason"),
             target=status.get("target"),
             candidate=status.get("candidate"),
+            source_root=status.get("sourceRoot"),
             device_id=status.get("deviceId"),
         )
 
@@ -690,6 +707,8 @@ class ExecutionManager:
             # The card resolved at admission is the card this execution reports,
             # even if the crash lost the status field that first carried it.
             fields["deviceId"] = record.get("device_id")
+        if "source_root" in record:
+            fields["sourceRoot"] = record.get("source_root")
         return self.store.transition(
             execution_id, api.ExecutionState.FINISHED,
             event="recovered_from_receipt", **fields)

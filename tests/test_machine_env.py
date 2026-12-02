@@ -44,6 +44,7 @@ BSKA = load_script(ADAPTERS / 'bska-npu/scripts/bska_gate.py', 'machine_env_bska
 TLNPU = load_script(ADAPTERS / 'tilelang-npu/scripts/tilelang_npu_gate.py', 'machine_env_tlnpu')
 TFOUNDRY = load_script(ADAPTERS / 'tilefoundry-npu/scripts/tilefoundry_host_gate.py', 'machine_env_tilefoundry')
 AIL = load_script(ADAPTERS / 'ail-npu/scripts/ail_host_gate.py', 'machine_env_ail')
+MK = load_script(ADAPTERS / 'megakernel-npu/scripts/megakernel_npu_gate.py', 'machine_env_megakernel')
 
 
 class EnvironmentCase(unittest.TestCase):
@@ -93,7 +94,8 @@ class KeySetParityCase(EnvironmentCase):
                                  (BSKA, machine_env.BSKA_NPU_KEYS),
                                  (TLNPU, machine_env.TILELANG_NPU_KEYS),
                                  (TFOUNDRY, machine_env.TILEFOUNDRY_NPU_KEYS),
-                                 (AIL, machine_env.AIL_NPU_KEYS)):
+                                 (AIL, machine_env.AIL_NPU_KEYS),
+                                 (MK, machine_env.MEGAKERNEL_NPU_KEYS)):
             self.assertEqual(tuple(sorted(module.TOOLCHAIN_KEYS)),
                              tuple(sorted(expected)), module.__name__)
 
@@ -132,7 +134,8 @@ class KeySetParityCase(EnvironmentCase):
                       'forgekernel-ascend-npu': FK, 'bska-npu': BSKA,
                       'tilelang-npu': TLNPU,
                       'tilefoundry-npu': TFOUNDRY,
-                      'ail-npu': AIL}[adapter]
+                      'ail-npu': AIL,
+                      'megakernel-npu': MK}[adapter]
             path = self.root / f'{adapter}.env'
             text = ''.join(f'{key}=' + chr(10) for key in spec['keys'])
             path.write_text(text)

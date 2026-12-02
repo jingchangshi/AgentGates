@@ -458,6 +458,98 @@ class CheckConfigAndRunCase(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
 
+    def test_run_cpu_runs_v56_hygiene_lints_when_present_and_fast_fails(self):
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.src)
+            self.write_env()
+            scripts_dir = self.src / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            dsm_lint = scripts_dir / "dsm_lower_triangular_lint.py"
+            test_lint = scripts_dir / "test_hygiene_lint.py"
+
+            def _make_cpu_runner(failing_script: str | None = None):
+                seen_cmds: list[tuple[str, Path]] = []
+
+                def _runner(cmd, *, cwd, env, **kwargs):
+                    seen_cmds.append((cmd, cwd))
+                    if failing_script and failing_script in cmd:
+                        return types.SimpleNamespace(
+                            returncode=1,
+                            stdout=f"{failing_script}: violation found\n",
+                            stderr="",
+                        )
+                    for part in cmd.split():
+                        if part.startswith("--junit-xml="):
+                            xml_path = Path(part.split("=", 1)[1].strip("'\""))
+                            xml_path.write_text(
+                                '<testsuite tests="2" failures="0" errors="0" skipped="0"></testsuite>',
+                                encoding="utf-8",
+                            )
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                return seen_cmds, _runner
+
+            # 1. Absent lint scripts (older TileFoundry commits): skipped cleanly.
+            seen_absent, runner_absent = _make_cpu_runner()
+            with patch.dict(os.environ, {"TILEFOUNDRY_NPU_ENV_FILE": str(self.env_file)}, clear=True), \
+                    patch.object(GATE.adapter_runtime, "run_host_bash", side_effect=runner_absent):
+                rc, obs = GATE.run_cpu(GATE.machine_values(), 30.0)
+            self.assertEqual(rc, 0)
+            self.assertTrue(obs["exitCodeZero"])
+            self.assertEqual(len(seen_absent), 1)
+            self.assertIn("-m pytest", seen_absent[0][0])
+
+            # 2. Both lint scripts present and passing: both run before pytest.
+            dsm_lint.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            test_lint.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            seen_pass, runner_pass = _make_cpu_runner()
+            with patch.dict(os.environ, {"TILEFOUNDRY_NPU_ENV_FILE": str(self.env_file)}, clear=True), \
+                    patch.object(GATE.adapter_runtime, "run_host_bash", side_effect=runner_pass):
+                rc, obs = GATE.run_cpu(GATE.machine_values(), 30.0)
+            self.assertEqual(rc, 0)
+            self.assertTrue(obs["exitCodeZero"])
+            self.assertEqual(len(seen_pass), 3)
+            self.assertIn("dsm_lower_triangular_lint.py", seen_pass[0][0])
+            self.assertIn(str(self.py), seen_pass[0][0])
+            self.assertEqual(seen_pass[0][1], self.src.resolve())
+            self.assertIn("test_hygiene_lint.py", seen_pass[1][0])
+            self.assertIn(str(self.py), seen_pass[1][0])
+            self.assertEqual(seen_pass[1][1], self.src.resolve())
+            self.assertIn("-m pytest", seen_pass[2][0])
+
+            # 3. Either lint failing fast-fails before pytest is ever launched.
+            for failing in ("dsm_lower_triangular_lint.py", "test_hygiene_lint.py"):
+                with self.subTest(failing=failing):
+                    seen_fail, runner_fail = _make_cpu_runner(failing)
+                    stderr = io.StringIO()
+                    with patch.dict(os.environ, {"TILEFOUNDRY_NPU_ENV_FILE": str(self.env_file)}, clear=True), \
+                            patch.object(sys, "stderr", stderr), \
+                            patch.object(GATE.adapter_runtime, "run_host_bash", side_effect=runner_fail):
+                        rc, obs = GATE.run_cpu(GATE.machine_values(), 30.0)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(obs["exitCodeZero"])
+                    self.assertEqual(obs["testsCollected"], 0)
+                    self.assertFalse(obs["testsCollectedPositive"])
+                    self.assertFalse(obs["notAllSkipped"])
+                    self.assertFalse(any("-m pytest" in cmd for cmd, _cwd in seen_fail))
+                    self.assertIn(failing, stderr.getvalue())
+                    self.assertIn("violation found", stderr.getvalue())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_occupancy_policy_defaults_to_shared_quiet_and_honors_exclusive(self):
+        self.assertEqual(GATE.occupancy_policy({}), "shared_quiet")
+        self.assertEqual(GATE.occupancy_policy({"TILEFOUNDRY_NPU_OCCUPANCY_POLICY": ""}), "shared_quiet")
+        self.assertEqual(
+            GATE.occupancy_policy({"TILEFOUNDRY_NPU_OCCUPANCY_POLICY": "exclusive"}),
+            "exclusive",
+        )
+        self.assertEqual(
+            GATE.occupancy_policy({"TILEFOUNDRY_NPU_OCCUPANCY_POLICY": "shared_quiet"}),
+            "shared_quiet",
+        )
+
 
 class CannbenchIntegrationCase(unittest.TestCase):
     def setUp(self):
@@ -1547,7 +1639,6 @@ class OptionalAgentKeysCase(unittest.TestCase):
 
             for legacy_dir_name, legacy_version in (
                 ("cann-8.5.0", "Version=8.5.0\n"),
-                ("cann-9.2.0", "Version=9.2.0\n"),
             ):
                 legacy_root = self.root / legacy_dir_name
                 (legacy_root / "compiler").mkdir(parents=True)
@@ -1599,17 +1690,18 @@ class OptionalAgentKeysCase(unittest.TestCase):
 
             self.write_env(
                 TILEFOUNDRY_NPU_CANN_SETUP=str(cann93_root / "set_env.sh"),
-                TILEFOUNDRY_NPU_CANN_SERIES="cann_9_2",
+                TILEFOUNDRY_NPU_CANN_SERIES="cann_9_3",
             )
             with patch.dict(os.environ, {"TILEFOUNDRY_NPU_ENV_FILE": str(self.env_file)}, clear=True):
                 self.assertEqual(GATE.main(["--check-config"]), 0)
-                self.assertEqual(GATE.resolve_cann_series(GATE.machine_values()), "cann_9_2")
+                self.assertEqual(GATE.resolve_cann_series(GATE.machine_values()), "cann_9_3")
 
-            self.write_env(TILEFOUNDRY_NPU_CANN_SERIES="cann_9_9")
-            with patch.dict(os.environ, {"TILEFOUNDRY_NPU_ENV_FILE": str(self.env_file)}, clear=True):
-                with self.assertRaises(SystemExit) as caught:
-                    GATE.main(["--check-config"])
-                self.assertEqual(caught.exception.code, 75)
+            for bad_series in ("cann_9_2", "cann_9_9"):
+                self.write_env(TILEFOUNDRY_NPU_CANN_SERIES=bad_series)
+                with patch.dict(os.environ, {"TILEFOUNDRY_NPU_ENV_FILE": str(self.env_file)}, clear=True):
+                    with self.assertRaises(SystemExit) as caught:
+                        GATE.main(["--check-config"])
+                    self.assertEqual(caught.exception.code, 75)
         finally:
             os.chdir(old_cwd)
 
@@ -1640,7 +1732,7 @@ class OptionalAgentKeysCase(unittest.TestCase):
         )
         shutil.rmtree(v49_src / "tests" / "ascend" / "cost_model")
         (v49_src / "tests" / "ascend" / "ir").mkdir(parents=True)
-        self.assertIn("tests/ascend/ir", GATE.default_cpu_tests(v49_src))
+        self.assertNotIn("tests/ascend/ir", GATE.default_cpu_tests(v49_src))
         self.assertNotIn("tests/ascend/cost_model", GATE.default_cpu_tests(v49_src))
 
         cache_dir = v49_src / "tests" / "ascend" / "ir" / "__pycache__"
@@ -1654,6 +1746,56 @@ class OptionalAgentKeysCase(unittest.TestCase):
         self.assertNotIn("tests/ascend/ir", filtered_tests)
         shards = GATE._expand_cpu_test_shards(v49_src, filtered_tests, 4)
         self.assertGreater(len(shards), 1)
+
+    def test_rejects_stale_cann_9_2_and_deleted_ir_and_npu_deselects(self) -> None:
+        self.assertNotIn("cann_9_2", GATE.VALID_CANN_SERIES)
+        self.assertNotIn("cann_9_2", ENV_CONTEXT.VALID_CANN_SERIES)
+        with self.assertRaises(GATE.BridgeError):
+            GATE.resolve_cann_series({"TILEFOUNDRY_NPU_CANN_SERIES": "cann_9_2"})
+        with self.assertRaises(ValueError):
+            ENV_CONTEXT.resolve_cann_series({"TILEFOUNDRY_NPU_CANN_SERIES": "cann_9_2"})
+
+        self.assertNotIn("tests/ascend/ir", GATE.OPTIONAL_CPU_TESTS)
+        stale_src = self.root / "tf-stale-ir"
+        (stale_src / "tests" / "ascend" / "ir").mkdir(parents=True)
+        self.assertNotIn("tests/ascend/ir", GATE.default_cpu_tests(stale_src))
+
+        deselect_joined = "\n".join(GATE.CPU_DEVICE_NODE_DESELECTS)
+        for deleted_file in (
+            "test_ablation_distiller_npu.py",
+            "test_e2e_evolution_npu.py",
+            "test_funnel_smoke_npu.py",
+        ):
+            self.assertNotIn(deleted_file, deselect_joined)
+
+    def test_accepts_l0_foundation_cann_9_3_and_manifest_sha256(self) -> None:
+        self.assertIn("tests/ascend/l0_foundation", GATE.OPTIONAL_CPU_TESTS)
+        l0_src = self.root / "tf-l0-foundation"
+        for sub in (
+            "tests/tilefoundry",
+            "tests/ascend/target",
+            "tests/ascend/passes",
+            "tests/ascend/operators",
+            "tests/ascend/l0_foundation",
+        ):
+            (l0_src / sub).mkdir(parents=True)
+        self.assertIn("tests/ascend/l0_foundation", GATE.default_cpu_tests(l0_src))
+
+        self.assertEqual(GATE.VALID_CANN_SERIES, ("cann_9_3",))
+        self.assertEqual(ENV_CONTEXT.VALID_CANN_SERIES, ("cann_9_3",))
+        self.assertEqual(GATE.resolve_cann_series({}), "cann_9_3")
+        self.assertEqual(ENV_CONTEXT.resolve_cann_series({}), "cann_9_3")
+        self.assertIn("cann-9.3.0", ENV_CONTEXT.CANN_SET_ENV)
+
+        deselect_joined = "\n".join(GATE.CPU_DEVICE_NODE_DESELECTS)
+        self.assertIn("test_surrogate_batch_npu.py", deselect_joined)
+        self.assertIn("test_micro_probes_npu.py", deselect_joined)
+
+        manifest_raw = json.loads((ADAPTER / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            manifest_raw["files"]["scripts/tilefoundry_host_gate.py"],
+            hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
+        )
 
 
 

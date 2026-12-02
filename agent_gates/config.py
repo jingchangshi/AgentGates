@@ -157,14 +157,15 @@ class Workspace:
     """One registered source tree and the machine resources it may use."""
 
     __slots__ = ("id", "source_root", "adapters", "allowed_gates",
-                 "allowed_npu_devices", "default_npu_device")
+                 "allow_worktrees", "allowed_npu_devices", "default_npu_device")
 
     def __init__(self, identifier, source_root, adapters, allowed_gates,
-                 allowed_npu_devices=None, default_npu_device=None):
+                 allow_worktrees=True, allowed_npu_devices=None, default_npu_device=None):
         self.id = identifier
         self.source_root = source_root
         self.adapters = adapters
         self.allowed_gates = allowed_gates
+        self.allow_worktrees = allow_worktrees
         self.allowed_npu_devices = allowed_npu_devices
         self.default_npu_device = default_npu_device
 
@@ -494,12 +495,15 @@ def from_mapping(raw, *, path=None):
             raise ConfigError(field, "must be a table")
         _check_unknown_keys(
             body,
-            ("source_root", "adapters", "allowed_gates",
+            ("source_root", "adapters", "allowed_gates", "allow_worktrees",
              "allowed_npu_devices", "default_npu_device"),
             field,
         )
         source_root = _canonical_directory(_require(body, "source_root", f"{field}.source_root"),
                                            f"{field}.source_root")
+        allow_worktrees = body.get("allow_worktrees", True)
+        if type(allow_worktrees) is not bool:
+            raise ConfigError(f"{field}.allow_worktrees", "must be a boolean")
         adapters_raw = _require(body, "adapters", f"{field}.adapters")
         if not isinstance(adapters_raw, list) or not adapters_raw:
             raise ConfigError(f"{field}.adapters", "must be a nonempty list of adapter ids")
@@ -563,6 +567,7 @@ def from_mapping(raw, *, path=None):
             source_root,
             tuple(adapters),
             allowed_gates,
+            allow_worktrees=allow_worktrees,
             allowed_npu_devices=ws_allowed_devices,
             default_npu_device=ws_default_device,
         )
@@ -717,6 +722,8 @@ def from_mapping(raw, *, path=None):
             "adapters": list(ws.adapters),
             "allowed_gates": sorted(ws.allowed_gates) if ws.allowed_gates else None,
         }
+        if not ws.allow_worktrees:
+            item["allow_worktrees"] = False
         if ws.allowed_npu_devices is not None:
             item["allowed_npu_devices"] = list(ws.allowed_npu_devices)
         if ws.default_npu_device is not None:

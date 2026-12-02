@@ -414,10 +414,9 @@ def resolve_device_pool(
     source: str | None = None,
 ) -> tuple[bool, list[str | None]]:
     """Validate request and resolve bounded authorized candidate device pool."""
-    workspace, manifest, ordered, _binding = manager._resolve(
+    workspace, manifest, ordered, _binding, effective_source = manager._resolve(
         workspace_id, adapter_id, list(gates), target, candidate, source=source
     )
-    effective_source = manager._resolve_source(workspace, source)
     needs_device = adapter_id.endswith("-npu") and any(
         manifest.resolve_recipe(manifest.gates[gate_id]["recipeId"], effective_source).uses_device
         for gate_id in ordered

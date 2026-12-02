@@ -1272,7 +1272,9 @@ class L3PromotionCase(_Fixture, unittest.TestCase):
                 ), \
                 patch.object(GATE.adapter_runtime, "run_host_bash", side_effect=runner), \
                 self.in_source():
-            rc, obs = GATE.run_l3_promotion(self.values(), 60.0)
+            values = self.values()
+            values["TILEFOUNDRY_NPU_OCCUPANCY_POLICY"] = "exclusive"
+            rc, obs = GATE.run_l3_promotion(values, 60.0)
         self.assertEqual(rc, 75)
         self.assertEqual(obs["errorCategory"], "occupancy")
         self.assertEqual(obs["deviceOccupancy"], "shared(1)")
@@ -1311,6 +1313,132 @@ class L3PromotionCase(_Fixture, unittest.TestCase):
         self.assertEqual(obs["deviceOccupancy"], "shared(1)")
         self.assertTrue(obs["windowOpened"])
         self.assertTrue(obs["windowReleased"])
+
+    def _cleanup_proc(self, proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def _run_l3_shared_quiet_with_monitor(self, *, probe_mem_sequence, workload_sleep):
+        ext_proc = subprocess.Popen(
+            ["/bin/sleep", "30"],
+            start_new_session=True,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        self.addCleanup(self._cleanup_proc, ext_proc)
+        seen = _Seen()
+        probe_mems_seen = []
+
+        def probe_processes(_npu_id, _timeout):
+            idx = min(len(probe_mems_seen), len(probe_mem_sequence) - 1)
+            mem_mb = probe_mem_sequence[idx]
+            probe_mems_seen.append(mem_mb)
+            return {
+                "ok": True,
+                "processTableSeen": True,
+                "processes": [{
+                    "pid": str(ext_proc.pid),
+                    "name": "sleep",
+                    "memoryMb": str(mem_mb),
+                }],
+                "error": None,
+            }
+
+        def run_host_bash(cmd, *, cwd, env, **kwargs):
+            seen.commands.append((cmd, dict(env)))
+            args = cmd.split()
+            script = Path(args[2]).name
+            if script == "preflight.py":
+                Path(args[3]).write_text(
+                    json.dumps(self.preflight_facts(env, seen)), encoding="utf-8"
+                )
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            completed = subprocess.run(
+                ["/bin/sleep", workload_sleep], env=env, check=False
+            )
+            if completed.returncode == 0:
+                Path(args[3]).write_text(
+                    json.dumps(self.workload_facts(env, seen)), encoding="utf-8"
+                )
+                Path(args[4]).write_text(self.junit_xml(), encoding="utf-8")
+                Path(env["TF_L3_EVIDENCE_PATH"]).write_text(
+                    json.dumps(self.evidence(env)), encoding="utf-8"
+                )
+            return types.SimpleNamespace(
+                returncode=completed.returncode, stdout="", stderr=""
+            )
+
+        env = self.environment()
+        admission_procs = [
+            {"pid": str(ext_proc.pid), "name": "sleep", "memoryMb": "4096"}
+        ]
+        health_ok = {"ok": True, "healthKind": "ok", "healthValue": "OK", "error": None}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(
+                    GATE.adapter_runtime,
+                    "processes_on",
+                    return_value=(admission_procs, 1),
+                ), \
+                patch.object(
+                    GATE.adapter_runtime, "run_host_bash", side_effect=run_host_bash
+                ), \
+                patch.object(
+                    GATE,
+                    "_probe_npu_mapping",
+                    return_value={"ok": True, "npuId": 1, "error": None},
+                ), \
+                patch.object(GATE, "_probe_device_health", return_value=health_ok), \
+                patch.object(
+                    GATE, "_probe_device_processes", side_effect=probe_processes
+                ), \
+                patch.object(GATE, "HEALTH_POLL_SECONDS", 0.05), \
+                patch.object(GATE, "HEALTH_PROBE_INTERVAL_SECONDS", 0.05), \
+                patch.object(GATE, "HEALTH_PID_RESCAN_SECONDS", 0.05), \
+                self.in_source():
+            values = self.values()
+            values["TILEFOUNDRY_NPU_OCCUPANCY_POLICY"] = "shared_quiet"
+            rc, obs = GATE.run_l3_promotion(values, 60.0)
+        return rc, obs, probe_mems_seen
+
+    def test_l3_promotion_shared_quiet_aborts_on_hbm_spike(self):
+        rc, obs, probe_mems = self._run_l3_shared_quiet_with_monitor(
+            probe_mem_sequence=[4096, 32768, 32768, 32768],
+            workload_sleep="10",
+        )
+        self.assertEqual(rc, 75)
+        self.assertEqual(obs["errorCategory"], "occupancy")
+        self.assertEqual(obs["failureCategory"], "occupancy")
+        self.assertEqual(obs["deviceOccupancy"], "shared(1)")
+        self.assertTrue(obs["windowOpened"])
+        self.assertTrue(obs["windowReleased"])
+        self.assertEqual(obs["healthMonitoring"]["outcome"], "aborted")
+        self.assertEqual(
+            obs["healthMonitoring"]["abort"]["kind"], "external_occupancy"
+        )
+        self.assertEqual(obs["healthMonitoring"]["abort"]["occupancy"], "shared(1)")
+        self.assertEqual(probe_mems, [4096, 32768, 32768])
+
+    def test_l3_promotion_shared_quiet_passes_under_steady_quiet_load(self):
+        rc, obs, probe_mems = self._run_l3_shared_quiet_with_monitor(
+            probe_mem_sequence=[4096],
+            workload_sleep="0.35",
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(obs["exitCodeZero"])
+        self.assertTrue(obs["promotionEligible"])
+        self.assertTrue(obs["occupancyRecorded"])
+        self.assertEqual(obs["deviceWindow"]["occupancy"], "shared(1)")
+        self.assertEqual(obs["deviceWindow"]["occupancyPolicy"], "shared_quiet")
+        self.assertTrue(obs["windowOpened"])
+        self.assertTrue(obs["windowReleased"])
+        self.assertEqual(obs["healthMonitoring"]["outcome"], "completed")
+        self.assertNotIn("abort", obs["healthMonitoring"])
+        self.assertGreaterEqual(len(probe_mems), 2)
+        self.assertTrue(all(mem == 4096 for mem in probe_mems))
 
     def test_candidate_kernel_compile_and_idempotence_failures_classify_as_candidate(self):
         junit_original = self.junit_xml
@@ -1440,11 +1568,222 @@ class L3PromotionCase(_Fixture, unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(obs["failureCategory"], "infra")
 
+    def test_l3_numeric_failure_at_case3_not_preempted_by_downstream_missing_cases(self):
+        required_cases = [str(i) for i in range(16)]
+        case_states = {"0": "passed", "1": "passed", "2": "passed", "3": "failed"}
+        candidate_fail = self.candidate_failure(node=AR_TESTS[0], case="3")
+        collateral_missing = self.producer_failure(
+            kind="coverage",
+            category="missing_case",
+            stage="coverage",
+            node=AR_TESTS[0],
+            case="4",
+            detail=f"{AR_TESTS[0]}:4 was not completed",
+        )
+        base_builder = self.failure_evidence(
+            [candidate_fail, collateral_missing],
+            node_states={AR_TESTS[0]: case_states},
+        )
+
+        def build_evidence(env):
+            packet = base_builder(env)
+            packet["nodes"][0]["status"] = "failed"
+            packet["nodes"][0]["requiredCases"] = list(required_cases)
+            packet["coverage"]["qualified"] = False
+            packet["coverage"]["cases"] = {
+                "expected": 16,
+                "completed": 4,
+                "missing": [f"{AR_TESTS[0]}:{i}" for i in range(4, 16)],
+                "unexpected": [],
+            }
+            return packet
+
+        junit_original = self.junit_xml
+
+        def first_failed(**kwargs):
+            return junit_original(statuses={
+                name: ("failed" if name == AR_TESTS[0] else "passed")
+                for name in AR_TESTS
+            })
+
+        self.evidence = build_evidence  # type: ignore[method-assign]
+        self.junit_xml = first_failed  # type: ignore[method-assign]
+        rc, obs = self.run_l3(self.fake_runner(workload_rc=1))
+        self.assertEqual(rc, 1)
+        self.assertFalse(obs["promotionEligible"])
+        self.assertEqual(obs["errorCategory"], "numeric")
+        self.assertEqual(obs["failureCategory"], "numeric")
+        self.assertEqual(obs["evidence"]["timing"]["startedAt"], "2026-01-01T00:00:00Z")
+        self.assertEqual(obs["evidence"]["timing"]["finishedAt"], "2026-01-01T00:01:00Z")
+
+        # Direct _l3_classify / _l3_evidence_summary check.
+        ev_packet = build_evidence({})
+        junit = GATE._l3_junit_from_xml(first_failed()) if hasattr(GATE, "_l3_junit_from_xml") else None
+        if junit is None:
+            xml_path = self.root / "direct_junit.xml"
+            xml_path.write_text(first_failed(), encoding="utf-8")
+            junit = GATE._l3_junit(xml_path)
+        category, coverage_complete, eligible, _notes = GATE._l3_classify(
+            rc=1,
+            expected=AR_TESTS,
+            junit=junit,
+            evidence=ev_packet,
+            task="level4/attention_residual",
+            operator="attention_residual",
+            candidate=self.candidate.resolve(),
+            candidate_digest=hashlib.sha256(self.candidate.read_bytes()).hexdigest(),
+            python=self.python.resolve(),
+        )
+        self.assertEqual(category, "numeric")
+        self.assertFalse(coverage_complete)
+        self.assertFalse(eligible)
+        summary = GATE._l3_evidence_summary(
+            ev_packet,
+            expected_module=self.candidate.resolve(),
+            candidate_relative="examples/ascend950pr_ops/attention_residual/kernels.py",
+            candidate_digest=hashlib.sha256(self.candidate.read_bytes()).hexdigest(),
+        )
+        assert summary is not None
+        self.assertEqual(summary["timing"], ev_packet["timing"])
+
+    def test_l3_missing_case_on_separate_unfailed_node_still_blocks_as_coverage(self):
+        candidate_fail = self.candidate_failure(node=AR_TESTS[0], case="3")
+        collateral_missing = self.producer_failure(
+            kind="coverage",
+            category="missing_case",
+            stage="coverage",
+            node=AR_TESTS[0],
+            case="4",
+            detail=f"{AR_TESTS[0]}:4 was not completed",
+        )
+        separate_missing = self.producer_failure(
+            kind="coverage",
+            category="missing_case",
+            stage="coverage",
+            node=AR_TESTS[1],
+            case="15",
+            detail=f"{AR_TESTS[1]}:15 was not completed",
+        )
+        base_builder = self.failure_evidence(
+            [candidate_fail, collateral_missing, separate_missing],
+            node_states={
+                AR_TESTS[0]: {"0": "passed", "1": "passed", "2": "passed", "3": "failed"},
+                AR_TESTS[1]: {"1": "passed"},
+            },
+        )
+
+        junit_original = self.junit_xml
+
+        def first_failed(**kwargs):
+            return junit_original(statuses={
+                name: ("failed" if name == AR_TESTS[0] else "passed")
+                for name in AR_TESTS
+            })
+
+        self.evidence = base_builder  # type: ignore[method-assign]
+        self.junit_xml = first_failed  # type: ignore[method-assign]
+        rc, obs = self.run_l3(self.fake_runner(workload_rc=1))
+        self.assertEqual(rc, 1)
+        self.assertFalse(obs["promotionEligible"])
+        self.assertEqual(obs["errorCategory"], "coverage")
+        self.assertEqual(obs["failureCategory"], "coverage")
+
+    def test_l3_npu_device_fault_returns_75_regardless_of_window_opened(self):
+        cases = (
+            ("E39006", "EE9999 E39006 init failed\n", ""),
+            ("TsdOpen failed", "", "TsdOpen failed, devId=1\n"),
+            ("507033", "aclrtSynchronizeStream error 507033\n", ""),
+        )
+        for sig, out, err in cases:
+            with self.subTest(sig=sig):
+                def fault_runner(cmd, *, cwd, env, **kwargs):
+                    script = Path(cmd.split()[2]).name
+                    if script == "preflight.py":
+                        facts_path = Path(cmd.split()[3])
+                        facts_path.write_text(
+                            json.dumps(self.preflight_facts(env, _Seen())),
+                            encoding="utf-8",
+                        )
+                        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return types.SimpleNamespace(returncode=1, stdout=out, stderr=err)
+
+                rc, obs = self.run_l3(fault_runner)
+                self.assertEqual(rc, 75)
+                self.assertTrue(obs["windowOpened"])
+                self.assertFalse(obs["exitCodeZero"])
+                self.assertFalse(obs["promotionEligible"])
+                self.assertFalse(obs["coverageComplete"])
+                self.assertEqual(obs["errorCategory"], "device_fault")
+                self.assertEqual(obs["failureCategory"], "device_fault")
+                self.assertIs(obs["deviceRejected"], True)
+                self.assertEqual(obs["deviceFaultSignature"], sig)
+
+    def test_l3_aicore_trap_and_assertion_error_remain_candidate_or_numeric_rc_1(self):
+        junit_original = self.junit_xml
+
+        def first_failed(**kwargs):
+            return junit_original(statuses={
+                name: ("failed" if name == AR_TESTS[0] else "passed")
+                for name in AR_TESTS
+            })
+
+        kernel_fail = self.producer_failure(
+            kind="candidate",
+            category="exception",
+            stage="kernel",
+            role="candidate",
+            node=AR_TESTS[0],
+            case="1",
+            exception_type="RuntimeError",
+            detail="AICore trap",
+        )
+
+        def trap_runner(cmd, *, cwd, env, **kwargs):
+            base = self.fake_runner(workload_rc=1)(cmd, cwd=cwd, env=env, **kwargs)
+            if Path(cmd.split()[2]).name != "preflight.py":
+                return types.SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr='RuntimeError: AICore trap during kernel launch\n',
+                )
+            return base
+
+        with patch.object(self, "junit_xml", first_failed), \
+                patch.object(self, "evidence", self.failure_evidence([kernel_fail])):
+            rc, obs = self.run_l3(trap_runner)
+        self.assertEqual(rc, 1)
+        self.assertTrue(obs["windowOpened"])
+        self.assertEqual(obs["errorCategory"], "candidate")
+        self.assertEqual(obs["failureCategory"], "candidate")
+        self.assertNotIn("deviceRejected", obs)
+        self.assertNotIn("deviceFaultSignature", obs)
+
+        def assertion_runner(cmd, *, cwd, env, **kwargs):
+            base = self.fake_runner(workload_rc=1)(cmd, cwd=cwd, env=env, **kwargs)
+            if Path(cmd.split()[2]).name != "preflight.py":
+                return types.SimpleNamespace(
+                    returncode=1,
+                    stdout="AssertionError: numeric mismatch max_diff=0.5\n",
+                    stderr="",
+                )
+            return base
+
+        with patch.object(self, "junit_xml", first_failed), \
+                patch.object(self, "evidence", self.numeric_evidence(node=AR_TESTS[0], case="1")):
+            rc, obs = self.run_l3(assertion_runner)
+        self.assertEqual(rc, 1)
+        self.assertTrue(obs["windowOpened"])
+        self.assertEqual(obs["errorCategory"], "numeric")
+        self.assertEqual(obs["failureCategory"], "numeric")
+        self.assertNotIn("deviceRejected", obs)
+        self.assertNotIn("deviceFaultSignature", obs)
+
 
 class L4IdlePolicyCase(_Fixture, unittest.TestCase):
     def test_prep_blocks_before_inspection_on_a_shared_device(self):
         with patch.dict(os.environ, self.environment(), clear=True):
             values = self.values()
+        values["TILEFOUNDRY_NPU_OCCUPANCY_POLICY"] = "exclusive"
         inspect = patch.object(GATE, "_inspect_conda_cannbench_env")
         with patch.dict(os.environ, self.environment(), clear=True), \
                 patch.object(
@@ -1462,6 +1801,7 @@ class L4IdlePolicyCase(_Fixture, unittest.TestCase):
     def test_official_run_blocks_before_inspection_on_a_shared_device(self):
         with patch.dict(os.environ, self.environment(), clear=True):
             values = self.values()
+        values["TILEFOUNDRY_NPU_OCCUPANCY_POLICY"] = "exclusive"
         inspect = patch.object(GATE, "_inspect_conda_cannbench_env")
         with patch.dict(os.environ, self.environment(), clear=True), \
                 patch.object(

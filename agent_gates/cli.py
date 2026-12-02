@@ -53,7 +53,11 @@ def parser():
             command.add_argument("--request-id")
             command.add_argument("--target")
             command.add_argument("--candidate")
-            command.add_argument("--source", type=str, help="optional linked worktree source root")
+            command.add_argument(
+                "--source",
+                type=Path,
+                help="linked git worktree root belonging to --workspace; omit for the registered root",
+            )
             command.add_argument(
                 "--device-id",
                 help="authorized NPU card for this execution; omit for the configured default")
@@ -68,7 +72,11 @@ def parser():
             command.add_argument("--run-id", required=True)
             command.add_argument("--target")
             command.add_argument("--candidate")
-            command.add_argument("--source", type=str, help="optional linked worktree source root")
+            command.add_argument(
+                "--source",
+                type=Path,
+                help="linked git worktree root belonging to --workspace; omit for the registered root",
+            )
         if name == "run-pool":
             command.add_argument("--workspace", required=True)
             command.add_argument("--adapter", required=True)
@@ -267,11 +275,13 @@ def _async_command(args):
     """Run one asynchronous verb; every failure becomes a stable error code."""
     try:
         manager = ExecutionManager()
+        source_root = str(args.source) if getattr(args, "source", None) is not None else None
         if args.command == "submit":
             request = ExecutionRequest(workspace=args.workspace, adapter=args.adapter,
                                        gates=args.gate, request_id=args.request_id,
                                        target=args.target, candidate=args.candidate,
-                                       device_id=args.device_id, source=args.source)
+                                       source_root=source_root,
+                                       device_id=args.device_id)
             return _emit(manager.submit(request), args)
         if args.command == "status":
             return _emit(manager.status(args.execution_id), args)
@@ -323,7 +333,7 @@ def _async_command(args):
         requirement = VerificationRequirement(workspace=args.workspace, adapter=args.adapter,
                                               required_gates=args.gate, run_id=args.run_id,
                                               target=args.target, candidate=args.candidate,
-                                              source=args.source)
+                                              source_root=source_root)
         result = verify_requirements(requirement, config=manager.config,
                                      registry=manager.registry, store=manager.evidence)
         return _emit(result, args, status_ok=result.satisfied)

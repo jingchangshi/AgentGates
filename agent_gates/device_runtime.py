@@ -442,6 +442,8 @@ def open_device_window(
     exclusive_env_name: str = "AGENT_GATES_REQUIRE_EXCLUSIVE_DEVICE",
     occupancy_fn: Callable[[str], str] | None = None,
     occupancy_details_fn: Callable[[str], tuple[str, list[dict[str, str]], int]] | None = None,
+    occupancy_snapshot_fn: Callable[[str, bool], tuple[str, list[dict[str, str]], int, int | None]] | None = None,
+    raw_occupancy_fn: Callable[[str], str] | None = None,
     read_quarantine_fn: Callable[[str | Path], dict | None] | None = None,
     probe_config=None,
     probe_artifacts_dir: str | Path | None = None,
@@ -495,13 +497,20 @@ def open_device_window(
         window_started = utc_timestamp()
         ext_procs: list[dict[str, str]] = []
         ext_mem_mb = 0
+        npu_id: int | None = None
         if occupancy_policy == "shared_quiet":
-            if occupancy_details_fn is not None:
+            if occupancy_snapshot_fn is not None:
+                occ, ext_procs, ext_mem_mb, npu_id = occupancy_snapshot_fn(device, False)
+            elif occupancy_details_fn is not None:
                 occ, ext_procs, ext_mem_mb = occupancy_details_fn(device)
             else:
                 occ, ext_procs, ext_mem_mb = device_occupancy_details(
                     device, exclusive=exclusive, error_cls=error_cls
                 )
+        elif occupancy_snapshot_fn is not None and (
+            occupancy_fn is None or occupancy_fn is raw_occupancy_fn
+        ):
+            occ, _, _, npu_id = occupancy_snapshot_fn(device, True)
         else:
             if occupancy_fn is not None:
                 occ = occupancy_fn(device)
@@ -600,6 +609,8 @@ def open_device_window(
                 "probeSeconds": probe_seconds,
                 "occupancy": occ,
             }
+            if npu_id is not None:
+                win["npuId"] = npu_id
             if warmup_seconds is not None:
                 win["warmupSeconds"] = round(float(warmup_seconds), 3)
             if active_probe_result is not None:

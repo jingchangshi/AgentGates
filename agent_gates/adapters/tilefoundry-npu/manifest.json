@@ -18,7 +18,7 @@
     "engineeringCore": ">=2.0.0"
   },
   "files": {
-    "scripts/tilefoundry_host_gate.py": "4253f63c804b689ad6f81f98f1d217b913a02335dc185fdb43189f4c7508a03e",
+    "scripts/tilefoundry_host_gate.py": "476fa4e3fd655e7c97b795685cfa2367d4e0ecbecfde27c98ea96e18966c9f91",
     "scripts/host_control.sh": "683a3b9f562dd2bf47149d52ebf638428236bfd49665644d1dca4c39bf73d029"
   },
   "recipes": [

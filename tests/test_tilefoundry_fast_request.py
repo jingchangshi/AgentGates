@@ -550,7 +550,9 @@ class FastRequestCase(unittest.TestCase):
         ):
             self.assertIn(rel, tests)
         (self.src / "tests" / "ascend" / "ir").mkdir(parents=True)
-        self.assertIn("tests/ascend/ir", GATE.default_cpu_tests(self.src))
+        self.assertNotIn("tests/ascend/ir", GATE.default_cpu_tests(self.src))
+        (self.src / "tests" / "ascend" / "l0_foundation").mkdir(parents=True)
+        self.assertIn("tests/ascend/l0_foundation", GATE.default_cpu_tests(self.src))
         self.assertEqual(
             GATE.cpu_tests({"TILEFOUNDRY_NPU_CPU_TESTS": "tests/device"}, self.src),
             ("tests/device",),
@@ -1154,7 +1156,11 @@ class FastRequestCase(unittest.TestCase):
         stdout = io.StringIO()
         with self._in_source(), \
                 patch.dict(os.environ, env, clear=True), \
-                patch.object(GATE.adapter_runtime, "processes_on", return_value=([4321], 1)), \
+                patch.object(
+                    GATE.adapter_runtime,
+                    "processes_on",
+                    return_value=([{"pid": "4321", "name": "python", "memoryMb": "32768"}], 1),
+                ), \
                 patch.object(GATE.locking, "lock_root", return_value=self.lock_root), \
                 redirect_stdout(stdout):
             rc = GATE.main(["--device-fast", "--timeout", "30"])
@@ -1207,6 +1213,84 @@ class FastRequestCase(unittest.TestCase):
         self.assertTrue(obs["windowOpened"])
         self.assertTrue(obs["windowReleased"])
         self.assertEqual(obs["healthMonitoring"]["abort"]["kind"], "external_occupancy")
+
+    def test_device_fast_classifies_npu_device_fault_signatures_as_blocked_env_75(self):
+        cases = (
+            ("E39006", "stdout", 'print("EE9999 E39006: Inner_Error_Failed_Send_OPP_To_Device")'),
+            ("TsdOpen failed", "stderr", 'import sys; print("TsdOpen failed, devId=1", file=sys.stderr)'),
+            ("507033", "stdout", 'print("aclrtSynchronizeStream failed, ret=507033")'),
+        )
+        for sig, stream_name, emit in cases:
+            with self.subTest(sig=sig, stream=stream_name):
+                (self.src / f"build/agent_gates/fast/{REQUEST_ID}.response.json").unlink(
+                    missing_ok=True
+                )
+                self.write_test_file(
+                    f"def test_surrogate_anchor_batch_npu() -> None:\n"
+                    f"    {emit}\n"
+                    f"    raise RuntimeError('npu runtime failed')\n"
+                )
+                self.write_request(REQUEST_ID, self.batch_request())
+                rc, obs = self.run_fast()
+                self.assertEqual(rc, 75)
+                self.assertFalse(obs["exitCodeZero"])
+                self.assertTrue(obs["windowOpened"])
+                self.assertEqual(obs["errorCategory"], "device_fault")
+                self.assertEqual(obs["failureCategory"], "device_fault")
+                self.assertIs(obs["deviceRejected"], True)
+                self.assertEqual(obs["deviceFaultSignature"], sig)
+
+    def test_device_fast_keeps_aicore_trap_and_assertion_error_as_candidate(self):
+        for exc_expr in ('RuntimeError("AICore trap")', 'AssertionError("numeric mismatch")'):
+            with self.subTest(exc=exc_expr):
+                (self.src / f"build/agent_gates/fast/{REQUEST_ID}.response.json").unlink(
+                    missing_ok=True
+                )
+                self.write_test_file(
+                    CANDIDATE_FAILURE_RESPONSE.replace(
+                        'raise AssertionError("fast batch candidate(s) failed")',
+                        f"raise {exc_expr}",
+                    )
+                )
+                self.write_request(
+                    REQUEST_ID, self.batch_request(require_all_passed=True)
+                )
+                rc, obs = self.run_fast()
+                self.assertEqual(rc, 1)
+                self.assertFalse(obs["exitCodeZero"])
+                self.assertEqual(obs["errorCategory"], "candidate")
+                self.assertEqual(obs["failureCategory"], "candidate")
+                self.assertNotIn("deviceRejected", obs)
+                self.assertNotIn("deviceFaultSignature", obs)
+
+    def test_batch_accepts_optional_positive_poison_pill_timeout_sec_and_rejects_invalid(self):
+        payload = self.batch_request()
+        payload["batches"][0]["poison_pill_timeout_sec"] = 12.5
+        self.write_request(REQUEST_ID, payload)
+        with self._in_source(), \
+                patch.dict(os.environ, self.environment(REQUEST_ID), clear=True), \
+                patch.object(GATE.locking, "lock_root", return_value=self.lock_root):
+            loaded = GATE._load_fast_request(
+                self.src,
+                GATE.machine_values(),
+                (f"fast/{REQUEST_ID}", f"build/agent_gates/fast/{REQUEST_ID}.request.json"),
+            )
+            self.assertIsNotNone(loaded)
+
+        for bad_val in (0, -5.0, True, "10"):
+            with self.subTest(bad_val=bad_val):
+                bad_payload = self.batch_request()
+                bad_payload["batches"][0]["poison_pill_timeout_sec"] = bad_val
+                self.write_request(REQUEST_ID, bad_payload)
+                with self._in_source(), \
+                        patch.dict(os.environ, self.environment(REQUEST_ID), clear=True), \
+                        patch.object(GATE.locking, "lock_root", return_value=self.lock_root):
+                    with self.assertRaises(GATE.BridgeError):
+                        GATE._load_fast_request(
+                            self.src,
+                            GATE.machine_values(),
+                            (f"fast/{REQUEST_ID}", f"build/agent_gates/fast/{REQUEST_ID}.request.json"),
+                        )
 
     @contextmanager
     def _record_host_call(self):

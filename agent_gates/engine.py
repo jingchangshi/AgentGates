@@ -24,7 +24,8 @@ ENV_KEYS = {"ascendnpu-ir": "ASCENDNPU_ENV_FILE", "tilelang-hivm": "TILELANG_HIV
             "forgekernel-ascend-npu": "FK_ASCEND_ENV_FILE", "bska-npu": "BSKA_NPU_ENV_FILE",
             "tilelang-npu": "TILELANG_NPU_ENV_FILE",
             "tilefoundry-npu": "TILEFOUNDRY_NPU_ENV_FILE",
-            "ail-npu": "AIL_NPU_ENV_FILE"}
+            "ail-npu": "AIL_NPU_ENV_FILE",
+            "megakernel-npu": "MEGAKERNEL_NPU_ENV_FILE"}
 
 # The environment prefix each Adapter owns. An Adapter reads only its own prefix,
 # so a stray export for one Adapter cannot steer another; this map is the single
@@ -34,7 +35,8 @@ OWN_PREFIX = {"ascendnpu-ir": "ASCENDNPU_", "tilelang-hivm": "TILELANG_HIVM_",
               "forgekernel-ascend-npu": "FK_ASCEND_", "bska-npu": "BSKA_NPU_",
               "tilelang-npu": "TILELANG_NPU_",
               "tilefoundry-npu": "TILEFOUNDRY_NPU_",
-              "ail-npu": "AIL_NPU_"}
+              "ail-npu": "AIL_NPU_",
+              "megakernel-npu": "MEGAKERNEL_NPU_"}
 
 # The Adapters that require an explicitly authorized NPU device. Each names its
 # own device variable and leases an npu:<id> on it, so two AgentGates runs cannot
@@ -46,7 +48,8 @@ DEVICE_ADAPTERS = {"tilelang-hivm-npu": "TILELANG_HIVM_DEVICE_ID",
                    "forgekernel-ascend-npu": "FK_ASCEND_DEVICE_ID",
                    "bska-npu": "BSKA_NPU_DEVICE_ID",
                    "tilefoundry-npu": "TILEFOUNDRY_NPU_DEVICE_ID",
-                   "ail-npu": "AIL_NPU_DEVICE_ID"}
+                   "ail-npu": "AIL_NPU_DEVICE_ID",
+                   "megakernel-npu": "MEGAKERNEL_NPU_DEVICE_ID"}
 
 # The variables a windowed Recipe reads to open the device lease itself. The
 # engine writes them only for a recipe that declares `deviceWindow`; every other
@@ -71,7 +74,8 @@ EXCLUSIVE_VARIABLE = {"tilelang-hivm-npu": "TILELANG_HIVM_REQUIRE_EXCLUSIVE_DEVI
                       "forgekernel-ascend-npu": "FK_ASCEND_REQUIRE_EXCLUSIVE_DEVICE",
                       "bska-npu": "BSKA_NPU_REQUIRE_EXCLUSIVE_DEVICE",
                       "tilefoundry-npu": "TILEFOUNDRY_NPU_REQUIRE_EXCLUSIVE_DEVICE",
-                      "ail-npu": "AIL_NPU_REQUIRE_EXCLUSIVE_DEVICE"}
+                      "ail-npu": "AIL_NPU_REQUIRE_EXCLUSIVE_DEVICE",
+                      "megakernel-npu": "MEGAKERNEL_NPU_REQUIRE_EXCLUSIVE_DEVICE"}
 
 # A configuration check explains itself on stderr. Only the last line is kept,
 # bounded, and it is the Adapter's own message: no environment values, no
@@ -187,7 +191,8 @@ def environment(manifest: Manifest, env_file: Path | None = None, device_id: str
     own = OWN_PREFIX.get(manifest.id, "")
     for name in [name for name in env
                  if name.startswith(("ASCENDNPU_", "TILELANG_HIVM_", "TILELANG_NPU_", "TLA_NPU_",
-                                     "FK_ASCEND_", "BSKA_NPU_", "TILEFOUNDRY_NPU_", "AIL_NPU_"))
+                                     "FK_ASCEND_", "BSKA_NPU_", "TILEFOUNDRY_NPU_",
+                                     "AIL_NPU_", "MEGAKERNEL_NPU_"))
                  and not name.startswith(own)]:
         del env[name]
     py_bin = os.path.dirname(os.path.abspath(sys.executable))

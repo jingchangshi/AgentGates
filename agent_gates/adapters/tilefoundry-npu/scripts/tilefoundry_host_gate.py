@@ -69,7 +69,7 @@ OPTIONAL_AGENT_LLM_KEYS = (
     "TILEFOUNDRY_NPU_AGY_MAX_CONCURRENCY",
 )
 
-VALID_CANN_SERIES = ("cann_9_2", "cann_9_3")
+VALID_CANN_SERIES = ("cann_9_3",)
 
 PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 OPTIONAL_PROXY_KEYS = tuple(f"TILEFOUNDRY_NPU_LLM_{key}" for key in PROXY_KEYS)
@@ -153,9 +153,9 @@ DEFAULT_CPU_TESTS = (
     "tests/ascend/operators",
 )
 # Collected when present so the V2 native CPU gate covers the agent, cost_model,
-# host L3, and legacy IR suites without breaking checkouts that omit or predate them.
+# and host L3 suites without breaking checkouts that omit or predate them.
 OPTIONAL_CPU_TESTS = (
-    "tests/ascend/ir",
+    "tests/ascend/l0_foundation",
     "tests/ascend/cost_model",
     "tests/ascend/agent",
     "tests/ascend/sil",
@@ -167,10 +167,6 @@ OPTIONAL_CPU_TESTS = (
 # torch_npu import still binds a device when a driver is present, so these
 # nodes are deselected by exact id and the device gate owns them.
 CPU_DEVICE_NODE_DESELECTS = (
-    "tests/ascend/agent/test_ablation_distiller_npu.py"
-    "::test_live_flywheel_micro_probe_verification_and_kb_admission",
-    "tests/ascend/agent/test_e2e_evolution_npu.py::test_live_e2e_agent_evolution_on_npu",
-    "tests/ascend/agent/test_funnel_smoke_npu.py::test_live_one_op_funnel_stage_a_b_c_on_npu",
     "tests/ascend/agent/test_surrogate_batch_npu.py::test_surrogate_anchor_batch_npu",
     "tests/ascend/target/test_micro_probes_npu.py::test_ascend950_calibration_micro_probes",
 )
@@ -1918,7 +1914,19 @@ def _load_fast_request(
                 raw_batch,
                 context=context,
                 required=("operator_name", "entrypoint", "candidates", "anchors"),
+                optional=("poison_pill_timeout_sec",),
             )
+            if "poison_pill_timeout_sec" in batch:
+                pill_timeout = batch["poison_pill_timeout_sec"]
+                if (
+                    isinstance(pill_timeout, bool)
+                    or not isinstance(pill_timeout, (int, float))
+                    or not math.isfinite(pill_timeout)
+                    or pill_timeout <= 0.0
+                ):
+                    raise BridgeError(
+                        f"fast request {context}.poison_pill_timeout_sec must be a finite positive number"
+                    )
             operator = _fast_name(batch["operator_name"], field=f"{context}.operator_name")
             if operator in operators:
                 raise BridgeError(f"fast request duplicates operator {operator!r}")
@@ -2456,16 +2464,40 @@ def _cpu_observations(succeeded: bool, collected: int, passed: int, failed: int,
     }
 
 
+def _device_occupancy_snapshot(
+    device: str, raise_on_blocked_exclusive: bool = False
+) -> tuple[str, list[dict[str, str]], int, int | None]:
+    try:
+        processes, npu_id = adapter_runtime.processes_on(int(device))
+    except adapter_runtime.BlockedEnv as exc:
+        if exclusive_requested():
+            if raise_on_blocked_exclusive:
+                raise BridgeError(str(exc)) from exc
+            raise BridgeError(str(exc), category="occupancy", occupancy="unknown") from exc
+        return "unknown", [], 0, None
+    occ = "free" if not processes else f"shared({len(processes)})"
+    total_mem_mb = 0
+    for row in processes:
+        if not isinstance(row, dict):
+            continue
+        try:
+            total_mem_mb += int(row.get("memoryMb") or 0)
+        except (TypeError, ValueError):
+            pass
+    return occ, processes, total_mem_mb, int(npu_id)
+
+
 def _device_occupancy(device: str) -> str:
-    return device_runtime.device_occupancy(
-        device, exclusive=exclusive_requested(), error_cls=BridgeError
-    )
+    occ, _, _, _ = _device_occupancy_snapshot(device, raise_on_blocked_exclusive=True)
+    return occ
+
+
+_RAW_DEVICE_OCCUPANCY = _device_occupancy
 
 
 def _device_occupancy_details(device: str) -> tuple[str, list[dict[str, str]], int]:
-    return device_runtime.device_occupancy_details(
-        device, exclusive=exclusive_requested(), error_cls=BridgeError
-    )
+    occ, processes, total_mem_mb, _ = _device_occupancy_snapshot(device)
+    return occ, processes, total_mem_mb
 
 
 OCCUPANCY_POLICIES = device_runtime.OCCUPANCY_POLICIES
@@ -2612,6 +2644,8 @@ def _open_device_window(
         exclusive_env_name="TILEFOUNDRY_NPU_REQUIRE_EXCLUSIVE_DEVICE",
         occupancy_fn=_device_occupancy,
         occupancy_details_fn=_device_occupancy_details,
+        occupancy_snapshot_fn=_device_occupancy_snapshot,
+        raw_occupancy_fn=_RAW_DEVICE_OCCUPANCY,
         read_quarantine_fn=_read_quarantine,
         error_cls=BridgeError,
         time_mod=time,
@@ -2661,6 +2695,47 @@ def _probe_npu_mapping(device: str, timeout: float) -> dict:
     return device_runtime.probe_npu_mapping(
         device, timeout, smi_runner=_bounded_smi_command
     )
+
+
+_USAGE_AICORE_RATE = re.compile(r"Aicore\s+Usage\s+Rate\(\%\)\s*:\s*(\d+)", re.IGNORECASE)
+_USAGE_HBM_BANDWIDTH_RATE = re.compile(
+    r"HBM\s+Bandwidth\s+Usage\s+Rate\(\%\)\s*:\s*(\d+)", re.IGNORECASE
+)
+
+
+def _probe_npu_usages(
+    npu_id: int, chip_id: int | None = None, timeout: float = 3.0
+) -> dict[str, int]:
+    """Probe AICore and HBM bandwidth usage percentages via npu-smi, degrading to {}."""
+    smi = adapter_runtime.smi_command()
+    base_cmd = [smi, "info", "-t", "usages", "-i", str(npu_id)]
+    if chip_id is not None:
+        result = _bounded_smi_command([*base_cmd, "-c", str(chip_id)], timeout)
+        if result.get("error") is not None or result.get("timedOut") or result.get("unreaped"):
+            return {}
+        combined = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}"
+        if result.get("returncode") != 0 or "does not support" in combined.lower():
+            result = _bounded_smi_command(base_cmd, timeout)
+    else:
+        result = _bounded_smi_command(base_cmd, timeout)
+
+    if (
+        result.get("error") is not None
+        or result.get("timedOut")
+        or result.get("unreaped")
+        or result.get("returncode") != 0
+    ):
+        return {}
+
+    stdout = result.get("stdout") or ""
+    usages: dict[str, int] = {}
+    aicore_match = _USAGE_AICORE_RATE.search(stdout)
+    if aicore_match is not None:
+        usages["aicoreUsagePct"] = int(aicore_match.group(1))
+    hbm_match = _USAGE_HBM_BANDWIDTH_RATE.search(stdout)
+    if hbm_match is not None:
+        usages["hbmBandwidthUsagePct"] = int(hbm_match.group(1))
+    return usages
 
 
 def _probe_device_health(npu_id: int, timeout: float) -> dict:
@@ -2921,9 +2996,6 @@ def _forward_proxy_env(
 
 
 def _detect_cann_series_from_setup(cann_setup: str) -> str:
-    # cann_9_3 is the sole active mainline; cann_9_2 is an inert schema
-    # placeholder selectable ONLY when explicitly set via
-    # TILEFOUNDRY_NPU_CANN_SERIES=cann_9_2.
     _ = cann_setup
     return "cann_9_3"
 
@@ -3060,7 +3132,7 @@ def occupancy_policy(values: dict[str, str]) -> str:
     """Resolve the device-window occupancy admission policy."""
     raw = (values.get("TILEFOUNDRY_NPU_OCCUPANCY_POLICY") or "").strip().lower()
     if not raw:
-        return "exclusive"
+        return "shared_quiet"
     if raw not in OCCUPANCY_POLICIES:
         raise BridgeError(
             "TILEFOUNDRY_NPU_OCCUPANCY_POLICY must be one of "
@@ -3189,6 +3261,63 @@ def check_config(
     return 0
 
 
+CPU_HYGIENE_LINT_SCRIPTS = (
+    "scripts/dsm_lower_triangular_lint.py",
+    "scripts/test_hygiene_lint.py",
+)
+
+
+def _run_cpu_hygiene_lints(
+    source: Path,
+    *,
+    python: Path,
+    env: dict[str, str],
+    conda_sh: Path,
+    conda_env: str,
+    deadline: _Deadline,
+    timeout: float,
+) -> bool:
+    """Run whole-tree V56 architecture/test hygiene lints present in source."""
+    for rel in CPU_HYGIENE_LINT_SCRIPTS:
+        lint_path = source / rel
+        if not lint_path.is_file():
+            continue
+        cmd = f"{shlex.quote(str(python))} {shlex.quote(str(lint_path))}"
+        try:
+            completed = adapter_runtime.run_host_bash(
+                cmd,
+                cwd=source,
+                env=dict(env),
+                cann_setup=None,
+                conda_sh=conda_sh,
+                conda_env=conda_env,
+                timeout=max(1.0, deadline.remaining()),
+                isolate_temp=True,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if exc.stderr:
+                sys.stderr.write(str(exc.stderr)[-4000:])
+            print(
+                f"{PROG}: CPU hygiene lint {rel} timed out after {timeout}s",
+                file=sys.stderr,
+            )
+            return False
+        if completed.returncode != 0:
+            output = "\n".join(
+                part for part in (completed.stdout, completed.stderr) if part
+            )
+            if output:
+                sys.stderr.write(
+                    output[-4000:] + ("\n" if not output.endswith("\n") else "")
+                )
+            print(
+                f"{PROG}: CPU hygiene lint failed ({rel}, exit {completed.returncode})",
+                file=sys.stderr,
+            )
+            return False
+    return True
+
+
 def run_cpu(values: dict[str, str], timeout: float) -> tuple[int, dict]:
     source = _source_root()
     tl_identity = tilelang_reuse_identity(values)
@@ -3214,6 +3343,21 @@ def run_cpu(values: dict[str, str], timeout: float) -> tuple[int, dict]:
         base_env["PYTHONPATH"] = _effective_pythonpath(tl_identity)
         if tl_identity is not None:
             base_env.setdefault("USE_CUDA", "0")
+        if not _run_cpu_hygiene_lints(
+            source,
+            python=python,
+            env=base_env,
+            conda_sh=conda_sh,
+            conda_env=conda_env,
+            deadline=deadline,
+            timeout=timeout,
+        ):
+            lint_obs = _cpu_observations(False, 0, 0, 0, 0)
+            lint_obs["cpuWorkers"] = len(shards)
+            lint_obs["environment"] = _environment_observations(values)
+            if tl_identity is not None:
+                lint_obs["tilelang"] = tl_identity
+            return 1, lint_obs
         if len(shards) > 1:
             base_env.update(CPU_WORKER_THREAD_ENV)
 
@@ -3345,8 +3489,20 @@ def _redact_llm_credential(text: str | bytes, credential: str) -> str:
     return text
 
 
-def _window_evidence(occupancy: str, window: dict) -> dict:
-    return device_runtime.window_evidence(occupancy, window)
+def _window_evidence(
+    occupancy: str, window: dict, *, npu_id: int | None = None
+) -> dict:
+    evidence = device_runtime.window_evidence(occupancy, window)
+    resolved_npu_id = npu_id
+    if resolved_npu_id is None and isinstance(window, dict):
+        resolved_npu_id = _int_or_none(
+            window.get("npuId") if "npuId" in window else window.get("npu_id")
+        )
+    if resolved_npu_id is not None:
+        usages = _probe_npu_usages(resolved_npu_id)
+        if usages:
+            evidence.update(usages)
+    return evidence
 
 
 @contextmanager
@@ -3581,6 +3737,7 @@ def _l3_evidence_summary(
         "referenceCache": _as_dict(evidence.get("referenceCache")),
         "writeErrors": list(_as_list(evidence.get("writeErrors"))),
         "interruption": _as_dict(evidence.get("interruption")),
+        "timing": _as_dict(evidence.get("timing")),
         "phase": evidence.get("phase"),
         # Producer-structured failure classification. Only a candidate/numeric
         # comparison failure may become a candidate verdict; everything else
@@ -3602,6 +3759,44 @@ def _l3_evidence_summary(
             if isinstance(node, dict)
         ],
     }
+
+
+_NPU_DEVICE_FAULT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bE39006\b"),
+    re.compile(r"\bInner_Error_Failed_Send_OPP_To_Device\b"),
+    re.compile(r"\bTsdOpen\s+failed\b", re.IGNORECASE),
+    re.compile(r"\btdt\s+error\b", re.IGNORECASE),
+    re.compile(r"\b507033\b"),
+    re.compile(r"\bACL_ERROR_RT_DEVICE[A-Z0-9_]*\b"),
+    re.compile(r"\bdrvError\b"),
+    re.compile(r"\bHCCL_E_INTERNAL\b"),
+    re.compile(r"\buncorrectable\s+ecc(?:\s+error)?\b", re.IGNORECASE),
+    re.compile(r"\becc\s+error\b", re.IGNORECASE),
+)
+
+
+def _detect_npu_device_fault(stdout: str, stderr: str) -> str | None:
+    """Detect deterministic CANN/driver/TSD/HCCN/ECC device fault signatures."""
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    if not combined:
+        return None
+    for pattern in _NPU_DEVICE_FAULT_PATTERNS:
+        match = pattern.search(combined)
+        if match is not None:
+            return match.group(0)
+    return None
+
+
+def _apply_npu_device_fault(obs: dict, sig: str, *, l3: bool = False) -> None:
+    """Attach canonical NPU device fault classification fields to an observation."""
+    obs["errorCategory"] = "device_fault"
+    obs["failureCategory"] = "device_fault"
+    obs["deviceRejected"] = True
+    obs["deviceFaultSignature"] = sig
+    obs["exitCodeZero"] = False
+    if l3:
+        obs["promotionEligible"] = False
+        obs["coverageComplete"] = False
 
 
 def run_device(values: dict[str, str], timeout: float, *, fast: bool = False) -> tuple[int, dict]:
@@ -3848,6 +4043,16 @@ def run_device(values: dict[str, str], timeout: float, *, fast: bool = False) ->
                             )
                         if tl_identity is not None:
                             obs["tilelang"] = tl_identity
+                        device_fault = (
+                            _detect_npu_device_fault(
+                                completed.stdout or "", completed.stderr or ""
+                            )
+                            if not ok
+                            else None
+                        )
+                        if device_fault is not None:
+                            _apply_npu_device_fault(obs, device_fault)
+                            return adapter_runtime.BLOCKED_ENV, obs
                         return (0 if ok else (completed.returncode or 1)), obs
 
                     if completed.stderr.strip():
@@ -3875,6 +4080,16 @@ def run_device(values: dict[str, str], timeout: float, *, fast: bool = False) ->
                             str(parsed.get("tilelangVersion", "")), credential
                         )
                         obs["tilelang"] = tl_identity
+                    device_fault = (
+                        _detect_npu_device_fault(
+                            completed.stdout or "", completed.stderr or ""
+                        )
+                        if not ok
+                        else None
+                    )
+                    if device_fault is not None:
+                        _apply_npu_device_fault(obs, device_fault)
+                        return adapter_runtime.BLOCKED_ENV, obs
                     return (0 if ok else (completed.returncode or 1)), obs
     except BridgeError as exc:
         obs = {
@@ -4059,14 +4274,38 @@ def _l3_failure_rows(evidence: dict | None) -> list[dict]:
     return unique
 
 
+def _candidate_failed_node_names(rows: list[dict]) -> set[str]:
+    """Return pytest node names that recorded an explicit candidate failure row."""
+    return {
+        str(row.get("node")).strip()
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("kind") or "").strip().lower() == "candidate"
+        and str(row.get("node") or "").strip()
+    }
+
+
+def _is_collateral_missing_case(row: dict, candidate_nodes: set[str]) -> bool:
+    """Return True only for downstream missing_case rows on an already failed candidate node."""
+    if str(row.get("kind") or "").strip().lower() != "coverage":
+        return False
+    if str(row.get("category") or "").strip().lower() != "missing_case":
+        return False
+    node_name = str(row.get("node") or "").strip()
+    return bool(node_name and node_name in candidate_nodes)
+
+
 def _l3_producer_block_kind(rows: list[dict]) -> str | None:
-    """Producer's own precedence: infrastructure/coverage outrank candidate."""
-    kinds = {str(row.get("kind") or "").strip().lower() for row in rows}
-    if "infrastructure" in kinds:
-        return "infrastructure"
-    if "coverage" in kinds:
-        return "coverage"
-    return None
+    """Producer's own precedence: infrastructure/non-collateral coverage outrank candidate."""
+    cand_nodes = _candidate_failed_node_names(rows)
+    has_coverage_block = False
+    for row in rows:
+        kind = str(row.get("kind") or "").strip().lower()
+        if kind == "infrastructure":
+            return "infrastructure"
+        if kind == "coverage" and not _is_collateral_missing_case(row, cand_nodes):
+            has_coverage_block = True
+    return "coverage" if has_coverage_block else None
 
 
 _CANDIDATE_KERNEL_STAGES = frozenset({"kernel", "compile", "cache_idempotence"})
@@ -4163,12 +4402,15 @@ def _l3_candidate_kernel_failure(
         for node in _as_list(evidence.get("nodes"))
         if isinstance(node, dict) and node.get("name")
     }
+    cand_nodes = _candidate_failed_node_names(failures)
     matched: list[dict] = []
     for row in failures:
         if _is_candidate_kernel_failure_row(
             row, node_records=node_records, junit_rows=junit_rows
         ):
             matched.append(row)
+            continue
+        if _is_collateral_missing_case(row, cand_nodes):
             continue
         kind = str(row.get("kind") or "").strip().lower()
         if kind in {"infrastructure", "coverage"}:
@@ -4625,7 +4867,7 @@ def run_l3_promotion(values: dict[str, str], timeout: float) -> tuple[int, dict]
                 occupancy_policy=policy,
                 max_ext_procs=max_procs,
                 max_hbm_mb=max_hbm,
-                enforce_proc_count=False,
+                enforce_proc_count=True,
             ) as finalize_window:
                 try:
                     if deadline.remaining() <= 0:
@@ -4659,7 +4901,7 @@ def run_l3_promotion(values: dict[str, str], timeout: float) -> tuple[int, dict]
                             occupancy_policy=policy,
                             shared_max_ext_procs=max_procs,
                             shared_max_hbm_mb=max_hbm,
-                            allow_external_in_shared=True,
+                            allow_external_in_shared=False,
                             phase_getter=lambda: phases[-1]["name"] if phases else None,
                         )
                     except subprocess.TimeoutExpired as exc:
@@ -4709,6 +4951,12 @@ def run_l3_promotion(values: dict[str, str], timeout: float) -> tuple[int, dict]
             )
             obs["evidence"] = evidence_summary
             rc = 0 if eligible else 1
+            if completed.returncode != 0 or not eligible:
+                sig = _detect_npu_device_fault(
+                    completed.stdout or "", completed.stderr or ""
+                )
+                if sig is not None:
+                    _apply_npu_device_fault(obs, sig, l3=True)
     except BridgeError as exc:
         obs["errorCategory"] = exc.category
         obs["error"] = str(exc)
@@ -4782,13 +5030,13 @@ def run_l3_promotion(values: dict[str, str], timeout: float) -> tuple[int, dict]
                 "byKind": ev_cache.get("byKind"),
             }
     if obs["errorCategory"] != "none":
-        if obs["errorCategory"] == "occupancy":
+        if obs["errorCategory"] in {"occupancy", "device_fault"}:
             rc = adapter_runtime.BLOCKED_ENV
         else:
             rc = 1 if obs.get("windowOpened") else adapter_runtime.BLOCKED_ENV
     # Promotion clients treat "numeric" and "candidate" as candidate failures.
-    # "coverage", "environment", "occupancy", "deadline", "signal", and "infra"
-    # are infrastructure blocks that preserve the candidate.
+    # "coverage", "environment", "occupancy", "device_fault", "deadline",
+    # "signal", and "infra" are infrastructure blocks that preserve the candidate.
     obs["failureCategory"] = (
         None if obs["errorCategory"] in {None, "none"} else obs["errorCategory"]
     )

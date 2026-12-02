@@ -91,13 +91,21 @@ def run_execution(execution_id: str, *, store: ExecutionStore, config, engine=No
     gates = list(request["gates"])
 
     workspace_entry = config.workspace(workspace)
-    requested_source = request.get("source_root")
+    requested_source = (
+        request.get("source_root")
+        if request.get("source_root") is not None
+        else request.get("source")
+    )
     try:
-        source = resolve_workspace_source(workspace_entry.source_root, requested_source)
+        source = resolve_workspace_source(
+            workspace_entry.source_root,
+            requested_source,
+            allow_worktrees=workspace_entry.allow_worktrees,
+        )
     except (OSError, ValueError) as exc:
         store.transition(execution_id, api.ExecutionState.INTERRUPTED,
-                         event="request_identity_changed",
-                         **{"exitReason": "REQUEST_IDENTITY_CHANGED: invalid source worktree: " + str(exc)[:400],
+                         event="source_invalid",
+                         **{"exitReason": "SOURCE_NOT_ALLOWED: " + str(exc)[:400],
                             "finishedAt": time.time()})
         return store.read_status(execution_id)
     adapter_entry = config.adapter(adapter)
