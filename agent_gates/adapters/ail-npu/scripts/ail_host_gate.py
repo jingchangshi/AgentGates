@@ -224,10 +224,11 @@ def _classify_blocked_env_message(message: str) -> tuple[str, str, str, str | No
         return "RESOURCE", "occupancy", "external_occupancy", occ
     if "no ascend npu mapped" in low:
         return "DEVICE", "infra", "device_missing", "unknown"
+    if "smi tool not found" in low:
+        return "DEPENDENCY", "environment", "non_device_host_tool_missing", "unknown"
     if any(
         tok in low
         for tok in (
-            "smi tool not found",
             "cannot determine npu occupancy",
             " exited ",
             " failed:",
@@ -251,6 +252,8 @@ def _classify_device_runtime_cause(
     if isinstance(exc.occupancy, str) and exc.occupancy.startswith("shared("):
         return "external_occupancy"
     msg = str(exc).lower()
+    if "smi tool not found" in msg:
+        return "non_device_host_tool_missing"
     if exc.category == "occupancy":
         if "did not open" in msg or "lease" in msg:
             return "device_lease_busy"
@@ -263,7 +266,6 @@ def _classify_device_runtime_cause(
         if any(
             tok in msg
             for tok in (
-                "smi tool not found",
                 "cannot determine npu occupancy",
                 " exited ",
                 " failed:",
@@ -366,6 +368,8 @@ def _emit_json(payload: dict[str, Any]) -> None:
         for k in (
             "route",
             "exitCodeZero",
+            "numericalFailurePreserved",
+            "numericalOk",
             "error",
             "errorCategory",
             "failoverCause",
@@ -678,7 +682,12 @@ def _validate_base_config(values: dict[str, str], source_root: Path) -> dict[str
     }
 
 
-def _validate_build_config(values: dict[str, str], source_root: Path) -> dict[str, Any]:
+def _validate_build_config(
+    values: dict[str, str],
+    source_root: Path,
+    *,
+    allow_missing_ptoas_if_venv: bool = False,
+) -> dict[str, Any]:
     cfg = _validate_base_config(values, source_root)
     deps_dir = _require_abs_dir(
         _require_key(values, "AIL_NPU_DEPS_DIR", category="DEPENDENCY"),
@@ -703,11 +712,15 @@ def _validate_build_config(values: dict[str, str], source_root: Path) -> dict[st
             config_category="DEPENDENCY",
         )
     ptoas_exe = _find_ptoas_exe(ptoas_root)
+    venv_root = Path(os.path.abspath(cfg["python"].parent.parent))
     if ptoas_exe is None:
-        raise BridgeError(
-            f"ptoas executable not found under AIL_NPU_PTOAS_ROOT={ptoas_root}",
-            config_category="DEPENDENCY",
-        )
+        if allow_missing_ptoas_if_venv and ptoas_root == venv_root:
+            _verify_ptoas_wheel(deps_dir, cfg["lock"])
+        else:
+            raise BridgeError(
+                f"ptoas executable not found under AIL_NPU_PTOAS_ROOT={ptoas_root}",
+                config_category="DEPENDENCY",
+            )
     cfg.update({
         "deps_dir": deps_dir,
         "ptoas_root": ptoas_root,
@@ -871,6 +884,28 @@ def _git_head(repo_path: Path, label: str) -> str:
     return proc.stdout.strip()
 
 
+def _git_clean_status(repo_path: Path, label: str) -> list[str]:
+    cmd = ["git", "-C", str(repo_path), "status", "--porcelain"]
+    if label == "pypto":
+        cmd.append("--ignore-submodules=dirty")
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BridgeError(
+            f"failed to read git status for {label} ({repo_path}): {(proc.stderr or proc.stdout).strip()}",
+            config_category="DEPENDENCY",
+        )
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if label == "pypto" and (repo_path / "runtime" / ".git").exists():
+        lines = [line for line in lines if line.strip() != "?? runtime/"]
+    return lines
+
+
 def _verify_upstream_commits(deps_dir: Path, lock_data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     components = lock_data["components"]
     repo_map = {
@@ -882,6 +917,7 @@ def _verify_upstream_commits(deps_dir: Path, lock_data: dict[str, Any]) -> tuple
     observed: dict[str, dict[str, Any]] = {}
     all_ok = True
     mismatches: list[str] = []
+    dirty_errors: list[str] = []
     for name, repo_path in repo_map.items():
         comp = components.get(name) or {}
         expected = comp.get("commit")
@@ -890,15 +926,29 @@ def _verify_upstream_commits(deps_dir: Path, lock_data: dict[str, Any]) -> tuple
         if not match:
             all_ok = False
             mismatches.append(f"{name}: expected {expected}, found {actual}")
+        clean = True
+        dirty_lines: list[str] = []
+        if name in {"pypto", "pto_isa", "pypto_lib"}:
+            dirty_lines = _git_clean_status(repo_path, name)
+            clean = not dirty_lines
+            if not clean:
+                all_ok = False
+                dirty_errors.append(f"{name}: dirty working tree ({dirty_lines[:5]})")
         observed[name] = {
             "path": str(repo_path),
             "expected": expected,
             "actual": actual,
             "matches": match,
+            "clean": clean,
         }
     if mismatches:
         raise BridgeError(
             "upstream.lock commit mismatch: " + "; ".join(mismatches),
+            config_category="DEPENDENCY",
+        )
+    if dirty_errors:
+        raise BridgeError(
+            "upstream repository must be clean: " + "; ".join(dirty_errors),
             config_category="DEPENDENCY",
         )
     return observed, all_ok
@@ -1344,7 +1394,7 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
 
 
 def _run_build_route(values: dict[str, str], source_root: Path, timeout: float) -> tuple[int, dict[str, Any]]:
-    cfg = _validate_build_config(values, source_root)
+    cfg = _validate_build_config(values, source_root, allow_missing_ptoas_if_venv=True)
     ail_python: Path = cfg["python"]
     deps_dir: Path = cfg["deps_dir"]
     ptoas_root: Path = cfg["ptoas_root"]
@@ -1386,9 +1436,10 @@ def _run_build_route(values: dict[str, str], source_root: Path, timeout: float) 
 
         # Check if editable imports already work without rebuilding; only build
         # build_package_a5 / editable install when missing, stale, or patch was just applied.
-        need_rebuild = bool(patch_obs.get("appliedNow")) or (not build_state["ok"])
+        need_simpler_rebuild = bool(patch_obs.get("appliedNow")) or (not build_state["ok"])
+        need_ptoas_install = cfg["ptoas_exe"] is None
         rebuilt_now = False
-        if not need_rebuild:
+        if not need_simpler_rebuild and not need_ptoas_install:
             probe_lines = list(bash_lines)
             probe_lines.append(
                 f"export AIL_GATE_STACK_SPEC={shlex.quote(_stack_spec_json(lock_data, deps_dir))}"
@@ -1406,18 +1457,50 @@ def _run_build_route(values: dict[str, str], source_root: Path, timeout: float) 
                 check=False,
             )
             if probe_proc.returncode != 0:
-                need_rebuild = True
+                probe_data: dict[str, Any] = {}
+                if stack_out_path.is_file():
+                    try:
+                        probe_data = json.loads(stack_out_path.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError:
+                        probe_data = {}
+                probe_errors = [str(e) for e in (probe_data.get("errors") or [])]
+                ptoas_failed = (
+                    not probe_data
+                    or "ptoas" not in (probe_data.get("modules") or {})
+                    or probe_data.get("ptoasCliVersion") != ptoas_wheel_obs.get("expectedCliVersion")
+                    or any("ptoas" in e.lower() for e in probe_errors)
+                )
+                other_failed = (
+                    not probe_data
+                    or "pypto" not in (probe_data.get("modules") or {})
+                    or "simpler" not in (probe_data.get("modules") or {})
+                    or any(
+                        "ptoas" not in e.lower()
+                        for e in probe_errors
+                    )
+                )
+                if ptoas_failed:
+                    need_ptoas_install = True
+                if other_failed or not ptoas_failed:
+                    need_simpler_rebuild = True
 
         build_log_path = run_dir / "build.log"
-        if need_rebuild:
+        if need_simpler_rebuild or need_ptoas_install:
             rebuilt_now = True
             build_lines = list(bash_lines)
             pypto_root = deps_dir / "pypto"
+            if need_simpler_rebuild:
+                build_lines.extend([
+                    "export CMAKE_BUILD_PARALLEL_LEVEL=8",
+                    'export SKBUILD_CMAKE_DEFINE="PYPTO_DEBUG_INFO_LEVEL=1;PYPTO_EXTERNAL_BUILD_JOBS=2"',
+                    f"{shlex.quote(str(ail_python))} -m pip install --no-build-isolation --no-deps --no-index -e {shlex.quote(str(pypto_root))}",
+                    f"{shlex.quote(str(ail_python))} -m pip install --no-build-isolation --no-deps --no-index --config-settings=build.targets=build_package_a5 -e {shlex.quote(str(simpler_root))}",
+                ])
+            if need_ptoas_install:
+                build_lines.append(
+                    f"{shlex.quote(str(ail_python))} -m pip install --no-deps --no-index --force-reinstall {shlex.quote(ptoas_wheel_obs['wheelPath'])}"
+                )
             build_lines.extend([
-                "export CMAKE_BUILD_PARALLEL_LEVEL=8",
-                'export SKBUILD_CMAKE_DEFINE="PYPTO_DEBUG_INFO_LEVEL=1;PYPTO_EXTERNAL_BUILD_JOBS=2"',
-                f"{shlex.quote(str(ail_python))} -m pip install --no-build-isolation --no-deps -e {shlex.quote(str(pypto_root))}",
-                f"{shlex.quote(str(ail_python))} -m pip install --no-build-isolation --no-deps --config-settings=build.targets=build_package_a5 -e {shlex.quote(str(simpler_root))}",
                 f"export AIL_GATE_STACK_SPEC={shlex.quote(_stack_spec_json(lock_data, deps_dir))}",
                 f"{shlex.quote(str(ail_python))} {shlex.quote(str(stack_check_path))} > {shlex.quote(str(stack_out_path))}",
             ])
@@ -1625,6 +1708,71 @@ def _run_npu_route(
                 finally:
                     _, win_payload = finalize_window()
         except device_runtime.DeviceRuntimeError as exc:
+            completed = getattr(exc, "completed", None)
+            completed_rc = getattr(exc, "completed_returncode", None)
+            pytest_text = (
+                pytest_log_path.read_text(encoding="utf-8", errors="replace")
+                if pytest_log_path.is_file()
+                else (getattr(completed, "stdout", "") or "")
+            )
+            counts = _parse_pytest_counts(pytest_text)
+            probe_text = (
+                probe_log_path.read_text(encoding="utf-8", errors="replace")
+                if probe_log_path.is_file()
+                else ""
+            )
+            mk_failed = False
+            if route == "megakernel":
+                mk_json = run_dir / "mk1_report.json"
+                if mk_json.is_file():
+                    try:
+                        mk_data = json.loads(mk_json.read_text(encoding="utf-8"))
+                        runs = mk_data.get("runs", [])
+                        mk_failed = bool(runs) and any(
+                            r.get("status") == "FAIL" for r in runs if isinstance(r, dict)
+                        )
+                    except json.JSONDecodeError:
+                        mk_failed = False
+            gdn_failed = route == "gdn" and "passed=False" in probe_text
+            combined_out = (
+                pytest_text
+                + "\n"
+                + probe_text
+                + "\n"
+                + (getattr(completed, "stderr", "") or "")
+            ).lower()
+            non_blocked_nonzero = (
+                completed_rc is not None
+                and completed_rc > 0
+                and completed_rc != adapter_runtime.BLOCKED_ENV
+            )
+            explicit_numeric_text = non_blocked_nonzero and any(
+                tok in combined_out
+                for tok in ("numerical", "allclose", "mismatch", "assertionerror", "failed")
+            )
+            if counts["testsFailed"] > 0 or mk_failed or gdn_failed or explicit_numeric_text:
+                obs_fail: dict[str, Any] = {
+                    "route": route,
+                    "exitCodeZero": False,
+                    "numericalFailurePreserved": True,
+                    "numericalOk": False,
+                    "error": str(exc),
+                    "errorCategory": "numerical",
+                    "failoverCause": "numerical_failure_preserved",
+                    "healthMonitoring": health_sink,
+                    **counts,
+                }
+                if exc.occupancy is not None:
+                    obs_fail["deviceOccupancy"] = exc.occupancy
+                if win_payload is not None:
+                    obs_fail["deviceWindow"] = win_payload
+                    obs_fail.update(device_runtime.window_evidence(win_payload["occupancy"], win_payload))
+                print(
+                    f"{PROG}: explicit numerical/test failure preserved despite health/cleanup error: {exc}",
+                    file=sys.stderr,
+                )
+                return 1, obs_fail
+
             cause = _classify_device_runtime_cause(exc, health_sink)
             obs_err: dict[str, Any] = {
                 "route": route,
@@ -1767,7 +1915,7 @@ def main(argv: list[str] | None = None) -> int:
             _validate_base_config(values, source_root)
             return 0
         if args.check_config_build:
-            _validate_build_config(values, source_root)
+            _validate_build_config(values, source_root, allow_missing_ptoas_if_venv=True)
             return 0
         if args.check_config_device:
             _validate_device_config(values, source_root)
