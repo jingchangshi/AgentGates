@@ -239,6 +239,15 @@ TILEFOUNDRY_NPU_KEYS = (
     'TILEFOUNDRY_NPU_CAMPAIGN_DEVICE_IDS',
 )
 
+AIL_NPU_KEYS = (
+    'AIL_NPU_PYTHON',
+    'AIL_NPU_CANN_SETUP',
+    'AIL_NPU_DEPS_DIR',
+    'AIL_NPU_PTOAS_ROOT',
+    'AIL_NPU_BUILD_SUBDIR',
+    'AIL_NPU_EVIDENCE_DIR',
+)
+
 # The adapter ID -> the prefix it owns, the selector variable it honours and the
 # machine file the checkout keeps beside its template.
 ADAPTERS = {
@@ -292,6 +301,12 @@ ADAPTERS = {
         'selector': 'TILEFOUNDRY_NPU_ENV_FILE',
         'directory': 'tilefoundry-npu',
         'keys': TILEFOUNDRY_NPU_KEYS,
+    },
+    'ail-npu': {
+        'prefix': 'AIL_NPU_',
+        'selector': 'AIL_NPU_ENV_FILE',
+        'directory': 'ail-npu',
+        'keys': AIL_NPU_KEYS,
     },
 }
 

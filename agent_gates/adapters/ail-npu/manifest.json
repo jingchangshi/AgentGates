@@ -1,0 +1,287 @@
+{
+  "schemaVersion": 1,
+  "id": "ail-npu",
+  "version": "1.0.0",
+  "capabilities": [
+    "cpu-regression",
+    "toolchain-build",
+    "device-regression",
+    "e2e-regression",
+    "megakernel-probe",
+    "gdn-probe"
+  ],
+  "skills": [],
+  "permissions": {
+    "sourceWrite": false,
+    "hostExecution": true
+  },
+  "runtimeCompatibility": {
+    "engineeringCore": ">=2.0.0"
+  },
+  "files": {
+    "scripts/ail_host_gate.py": "1f344c89089ceca75536a905a16e1401ab1ed340a936ff21280b927a3f7e1386",
+    "patches/simpler_cann930_ccu_namespace.patch": "5bde99764b6d1b379ea776b478c895e566eeac223a5573b29bc59cb57318c5c3"
+  },
+  "recipes": [
+    {
+      "id": "ail-npu.cpu",
+      "cwd": "source",
+      "timeout": 600,
+      "device": "none",
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--cpu",
+        "--timeout",
+        "540"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "ail-npu.build",
+      "cwd": "source",
+      "timeout": 1800,
+      "device": "none",
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--build",
+        "--timeout",
+        "1740"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config-build"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "ail-npu.device",
+      "cwd": "source",
+      "timeout": 900,
+      "deviceWindow": {
+        "waitSeconds": 60
+      },
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--device",
+        "--timeout",
+        "840"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config-device"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "ail-npu.e2e",
+      "cwd": "source",
+      "timeout": 1800,
+      "deviceWindow": {
+        "waitSeconds": 60
+      },
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--e2e",
+        "--timeout",
+        "1740"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config-device"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "ail-npu.megakernel",
+      "cwd": "source",
+      "timeout": 900,
+      "deviceWindow": {
+        "waitSeconds": 60
+      },
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--megakernel",
+        "--timeout",
+        "840"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config-device"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "ail-npu.gdn",
+      "cwd": "source",
+      "timeout": 900,
+      "deviceWindow": {
+        "waitSeconds": 60
+      },
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--gdn",
+        "--timeout",
+        "840"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config-device"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "ail-npu-cpu",
+      "recipeId": "ail-npu.cpu",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "cannNotLoaded": true,
+        "noNpuLease": true,
+        "doctorCpuPassed": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsFailed": 0
+      }
+    },
+    {
+      "id": "ail-npu-build",
+      "recipeId": "ail-npu.build",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "upstreamLockVerified": true,
+        "simplerPatchVerified": true,
+        "simplerBuildVerified": true,
+        "ptoasVerified": true,
+        "loadedRuntimeVerified": true,
+        "noCannShadowing": true
+      }
+    },
+    {
+      "id": "ail-npu-device",
+      "recipeId": "ail-npu.device",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "doctorStrictPassed": true,
+        "loadedRuntimeVerified": true,
+        "noCannShadowing": true,
+        "upstreamLockVerified": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsFailed": 0,
+        "windowOpened": true,
+        "windowReleased": true,
+        "occupancyRecorded": true
+      },
+      "dependsOn": [
+        "ail-npu-cpu",
+        "ail-npu-build"
+      ]
+    },
+    {
+      "id": "ail-npu-e2e",
+      "recipeId": "ail-npu.e2e",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "doctorStrictPassed": true,
+        "loadedRuntimeVerified": true,
+        "noCannShadowing": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsFailed": 0,
+        "windowOpened": true,
+        "windowReleased": true,
+        "occupancyRecorded": true
+      },
+      "dependsOn": [
+        "ail-npu-device"
+      ]
+    },
+    {
+      "id": "ail-npu-megakernel",
+      "recipeId": "ail-npu.megakernel",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "doctorStrictPassed": true,
+        "loadedRuntimeVerified": true,
+        "noCannShadowing": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsFailed": 0,
+        "probePassed": true,
+        "windowOpened": true,
+        "windowReleased": true,
+        "occupancyRecorded": true
+      },
+      "dependsOn": [
+        "ail-npu-device"
+      ]
+    },
+    {
+      "id": "ail-npu-gdn",
+      "recipeId": "ail-npu.gdn",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "doctorStrictPassed": true,
+        "loadedRuntimeVerified": true,
+        "noCannShadowing": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsFailed": 0,
+        "probePassed": true,
+        "windowOpened": true,
+        "windowReleased": true,
+        "occupancyRecorded": true
+      },
+      "dependsOn": [
+        "ail-npu-device"
+      ]
+    }
+  ]
+}

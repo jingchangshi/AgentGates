@@ -1,0 +1,13 @@
+diff --git a/src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp b/src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp
+index 38d72d517..59d44a16b 100644
+--- a/src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp
++++ b/src/a5/platform/onboard/host/ccu_domain_registration_hcomm.cpp
+@@ -26,7 +26,7 @@ struct ReadyDefinition {
+ };
+ 
+ CcuResult ready_definition(const ReadyDefinition *definition) {
+-    namespace ccu = AscendC::ccu;
++    namespace ccu = hcomm::ccu;
+     const auto &binding = *definition->binding;
+     ccu::Event ready(binding.ready_event_handle);
+     const CcuResult rc = ccu::EventRecord(ready);
