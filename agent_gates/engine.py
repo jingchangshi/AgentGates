@@ -864,14 +864,17 @@ class Engine:
             # itself is recorded and never gated: another tenant on the card is
             # normal, and must not become a failure.
             #
-            # A gate already classified BLOCKED_ENV is the one exception, and it
-            # is not an exemption from the rule: the Adapter reported that the
-            # work could not start, so no window exists to be shown. Demanding one
-            # would rewrite an honest resource refusal into INVALID_EVIDENCE, which
-            # claims the evidence was bad rather than that nothing ran. The lease
-            # is still accounted for: it must have been released, or a blocked run
-            # would silently keep holding the card.
-            if gate["status"] == "BLOCKED_ENV":
+            # A gate already classified BLOCKED_ENV is the one exception when
+            # no window was opened: the Adapter reported that the work could not
+            # start, so no window exists to be shown. Demanding one would
+            # rewrite an honest resource refusal into INVALID_EVIDENCE, which
+            # claims the evidence was bad rather than that nothing ran. When
+            # the Adapter DID open a window before encountering a post-window
+            # BLOCKED_ENV (e.g. mid-run device error or intrusion), validate and
+            # preserve the opened window instead of overwriting it with
+            # notOpened. The lease is still accounted for: it must have been
+            # released, or a blocked run would silently keep holding the card.
+            if gate["status"] == "BLOCKED_ENV" and "deviceWindow" not in gate["observations"]:
                 gate["deviceWindow"] = {"resource": lease["resource"], "path": lease["path"],
                                         "startedAt": None, "releasedAt": None,
                                         "occupancy": "unknown", "waited": 0.0,

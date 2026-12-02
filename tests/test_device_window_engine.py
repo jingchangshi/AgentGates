@@ -189,8 +189,43 @@ class WindowedRunCase(WindowFixture):
         self.assertIs(gate["deviceWindow"].get("notOpened"), True)
         self.assertIsNone(gate["deviceWindow"]["startedAt"])
         self.assertIsNone(gate["deviceWindow"]["releasedAt"])
+        self.assertNotIn("deviceLeaseWindows", run)
         with ResourceLock("npu:3", self.root / "locks"):
             pass
+
+    def test_a_gate_blocked_after_opening_the_window_preserves_valid_window(self):
+        # Post-window BLOCKED_ENV (e.g. mid-run device fault or external
+        # occupancy after acquiring the lease) must preserve and validate the
+        # opened window instead of overwriting it with notOpened: True.
+        code = WINDOWED + "\nraise SystemExit(75)\n"
+        self.write({"deviceWindow": {"waitSeconds": 10}}, blocked=[75], code=code)
+        run = self.run_fixture()
+        gate = run["gates"][0]
+        self.assertEqual(run["status"], "BLOCKED_ENV", gate)
+        self.assertEqual(gate["status"], "BLOCKED_ENV", gate)
+        window = gate["deviceWindow"]
+        self.assertNotIn("notOpened", window)
+        self.assertEqual(window["resource"], "npu:3")
+        self.assertEqual(window["occupancy"], "shared(2)")
+        self.assertIsNotNone(window["startedAt"])
+        self.assertIsNotNone(window["releasedAt"])
+        self.assertLessEqual(window["startedAt"], window["releasedAt"])
+        self.assertEqual(run["deviceLeaseWindows"], [{"gateId": "fixture-gate", **window}])
+        with ResourceLock("npu:3", self.root / "locks"):
+            pass
+
+    def test_a_gate_blocked_after_opening_with_malformed_window_is_invalid_evidence(self):
+        code = WINDOWED.replace(
+            '"resource": os.environ["AGENT_GATES_DEVICE_LEASE_RESOURCE"]',
+            '"resource": "npu:7"',
+        ) + "\nraise SystemExit(75)\n"
+        self.write({"deviceWindow": {"waitSeconds": 10}}, blocked=[75], code=code)
+        run = self.run_fixture()
+        gate = run["gates"][0]
+        self.assertEqual(run["status"], "INVALID_EVIDENCE", gate)
+        self.assertEqual(gate["status"], "INVALID_EVIDENCE", gate)
+        self.assertIn("DEVICE_WINDOW_RESOURCE_MISMATCH", gate["failures"])
+        self.assertNotIn("deviceLeaseWindows", run)
 
     def test_another_holder_of_the_card_lease_is_reported_not_refused(self):
         # Sharing a card is normal. A window reports what it saw and runs anyway;
