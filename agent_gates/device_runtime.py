@@ -94,7 +94,7 @@ def device_occupancy(
         processes, _ = adapter_runtime.processes_on(int(device))
     except adapter_runtime.BlockedEnv as exc:
         if exclusive:
-            raise error_cls(str(exc)) from exc
+            raise error_cls(str(exc), category="infra", occupancy="unknown") from exc
         return "unknown"
     return "free" if not processes else f"shared({len(processes)})"
 

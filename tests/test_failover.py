@@ -195,6 +195,8 @@ class ClassifyFailoverTests(unittest.TestCase):
             "venv missing for npu device",
             "pip wheel missing on card 2",
             "conda environment corrupt for device",
+            "Errno 28: No space left on device",
+            "No space left on device",
         ):
             receipt = {
                 "status": "BLOCKED_ENV",
@@ -206,6 +208,26 @@ class ClassifyFailoverTests(unittest.TestCase):
             dec = classify_failover_eligibility(self._status(), receipt)
             self.assertFalse(dec.retryable, detail)
             self.assertEqual(dec.classification, "non_device_resource_error")
+
+        # failoverCause values emitted by host gates classify accurately
+        for cause in (
+            "external_occupancy",
+            "probe_unavailable",
+            "device_missing",
+            "device_unavailable",
+            "device_error",
+            "device_quarantined",
+            "device_lease_busy",
+        ):
+            receipt = {
+                "status": "BLOCKED_ENV",
+                "gates": [{"gateId": "npu", "status": "BLOCKED_ENV",
+                           "failures": ["BLOCKED_EXIT_CODE: 75"],
+                           "observations": {"exitCodeZero": False, "failoverCause": cause}}],
+            }
+            dec = classify_failover_eligibility(self._status(), receipt)
+            self.assertTrue(dec.retryable, cause)
+            self.assertEqual(dec.classification, cause)
 
         # Unattributed / failed / timeout / empty probes
         for probe_cls in ("DEVICE_PROBE_UNATTRIBUTED", "DEVICE_PROBE_TIMEOUT",

@@ -48,7 +48,7 @@ _DEVICE_RESOURCE_HINTS = (
     "driver",
 )
 
-_NON_DEVICE_ONLY_HINTS = ("disk", "conda", "venv", "pip")
+_NON_DEVICE_ONLY_HINTS = ("disk", "conda", "venv", "pip", "no space left on device")
 
 
 @dataclass(frozen=True)

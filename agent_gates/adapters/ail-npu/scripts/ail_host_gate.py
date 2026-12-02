@@ -205,12 +205,73 @@ class BridgeError(ValueError):
         *,
         config_category: str = "CONFIG",
         error_category: str = "environment",
-        failover_category: str | None = None,
+        failover_cause: str | None = None,
+        device_occupancy: str | None = None,
     ) -> None:
         super().__init__(message)
         self.config_category = config_category
         self.error_category = error_category
-        self.failover_category = failover_category
+        self.failover_cause = failover_cause
+        self.device_occupancy = device_occupancy
+
+
+def _classify_blocked_env_message(message: str) -> tuple[str, str, str, str | None]:
+    """Map adapter_runtime.BlockedEnv text to (config_cat, err_cat, failover_cause, occupancy)."""
+    low = message.lower()
+    if "is busy" in low:
+        pids = len(re.findall(r"\bpid=", message))
+        occ = f"shared({pids})" if pids > 0 else "unknown"
+        return "RESOURCE", "occupancy", "external_occupancy", occ
+    if "no ascend npu mapped" in low:
+        return "DEVICE", "infra", "device_missing", "unknown"
+    if any(
+        tok in low
+        for tok in (
+            "smi tool not found",
+            "cannot determine npu occupancy",
+            " exited ",
+            " failed:",
+        )
+    ):
+        return "DEVICE", "infra", "probe_unavailable", "unknown"
+    return "DEVICE", "infra", "device_unavailable", "unknown"
+
+
+def _classify_device_runtime_cause(
+    exc: device_runtime.DeviceRuntimeError,
+    health: dict[str, Any] | None = None,
+) -> str | None:
+    """Derive a confirmed failoverCause from a DeviceRuntimeError and health snapshot."""
+    if isinstance(health, dict) and isinstance(health.get("abort"), dict):
+        abort_kind = str(health["abort"].get("kind") or "").strip().lower()
+        if abort_kind:
+            return abort_kind
+    if exc.occupancy == "quarantined":
+        return "device_quarantined"
+    if isinstance(exc.occupancy, str) and exc.occupancy.startswith("shared("):
+        return "external_occupancy"
+    msg = str(exc).lower()
+    if exc.category == "occupancy":
+        if "did not open" in msg or "lease" in msg:
+            return "device_lease_busy"
+        if "busy" in msg:
+            return "external_occupancy"
+        return "occupancy_unknown"
+    if exc.category == "infra":
+        if "no ascend npu mapped" in msg:
+            return "device_missing"
+        if any(
+            tok in msg
+            for tok in (
+                "smi tool not found",
+                "cannot determine npu occupancy",
+                " exited ",
+                " failed:",
+            )
+        ):
+            return "probe_unavailable"
+        return "device_unavailable"
+    return None
 
 
 def _die(code: int, message: str) -> NoReturn:
@@ -222,6 +283,60 @@ def _emit_config_observation(category: str, detail: str) -> None:
     clean = " ".join(str(detail).split())[:300] or "configuration check failed"
     payload = json.dumps({"category": category, "detail": clean}, ensure_ascii=True)
     print(f"AGENT_GATES_CONFIG:{payload}", file=sys.stderr)
+
+
+def _compact_health_monitoring(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return str(raw)[:400] if isinstance(raw, str) else raw
+    compact: dict[str, Any] = {"truncated": True}
+    for key in ("outcome", "mode", "device", "npuId", "health", "occupancy"):
+        if key in raw:
+            compact[key] = raw[key]
+    if isinstance(raw.get("unknownSignals"), list):
+        compact["unknownSignals"] = [str(x)[:120] for x in raw["unknownSignals"][:16]]
+    if isinstance(raw.get("abort"), dict):
+        abort = raw["abort"]
+        compact_abort: dict[str, Any] = {}
+        for key in ("kind", "occupancy", "phase"):
+            if key in abort:
+                compact_abort[key] = abort[key]
+        if "reason" in abort:
+            compact_abort["reason"] = str(abort["reason"])[:300]
+        compact["abort"] = compact_abort
+    if isinstance(raw.get("cleanup"), dict):
+        cleanup = raw["cleanup"]
+        compact_cleanup: dict[str, Any] = {}
+        for key in ("outcome", "workerJoined", "incomplete"):
+            if key in cleanup:
+                compact_cleanup[key] = cleanup[key]
+        if isinstance(cleanup.get("surviving"), list):
+            compact_cleanup["surviving"] = cleanup["surviving"][:16]
+        if isinstance(cleanup.get("quarantine"), dict):
+            q = cleanup["quarantine"]
+            compact_q = {k: q[k] for k in ("written", "path", "reason") if k in q}
+            if isinstance(compact_q.get("reason"), str):
+                compact_q["reason"] = compact_q["reason"][:200]
+            compact_cleanup["quarantine"] = compact_q
+        compact["cleanup"] = compact_cleanup
+    return compact
+
+
+def _compact_device_window(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+    keys = (
+        "resource",
+        "path",
+        "startedAt",
+        "releasedAt",
+        "occupancy",
+        "waited",
+        "heldSeconds",
+        "probeSeconds",
+        "warmupSeconds",
+        "notOpened",
+    )
+    return {k: raw[k] for k in keys if k in raw}
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -237,6 +352,10 @@ def _emit_json(payload: dict[str, Any]) -> None:
     for key in ("probeSummary", "doctorDetail", "error", "pytestSummary"):
         if isinstance(trimmed.get(key), str) and len(trimmed[key]) > 800:
             trimmed[key] = trimmed[key][:800] + "...<truncated>"
+    if isinstance(trimmed.get("healthMonitoring"), dict):
+        hm_encoded = _encode(trimmed["healthMonitoring"])
+        if len(hm_encoded.encode("utf-8")) > 4000:
+            trimmed["healthMonitoring"] = _compact_health_monitoring(trimmed["healthMonitoring"])
     text = _encode(trimmed)
     if len(text.encode("utf-8")) <= MAX_STDOUT_BYTES:
         print(text, flush=True)
@@ -249,9 +368,13 @@ def _emit_json(payload: dict[str, Any]) -> None:
             "exitCodeZero",
             "error",
             "errorCategory",
-            "failoverCategory",
+            "failoverCause",
+            "deviceInfraCause",
             "deviceOccupancy",
             "deviceWindow",
+            "windowOpened",
+            "windowReleased",
+            "occupancyRecorded",
             "healthMonitoring",
             "testsCollected",
             "testsPassed",
@@ -274,6 +397,34 @@ def _emit_json(payload: dict[str, Any]) -> None:
         )
         if k in trimmed
     }
+    if "healthMonitoring" in minimal:
+        minimal["healthMonitoring"] = _compact_health_monitoring(minimal["healthMonitoring"])
+    text = _encode(minimal)
+    if len(text.encode("utf-8")) <= MAX_STDOUT_BYTES:
+        print(text, flush=True)
+        return
+
+    if "deviceWindow" in minimal:
+        minimal["deviceWindow"] = _compact_device_window(minimal["deviceWindow"])
+    if isinstance(minimal.get("error"), str) and len(minimal["error"]) > 400:
+        minimal["error"] = minimal["error"][:400] + "...<truncated>"
+    text = _encode(minimal)
+    if len(text.encode("utf-8")) <= MAX_STDOUT_BYTES:
+        print(text, flush=True)
+        return
+
+    minimal.pop("logFiles", None)
+    if "healthMonitoring" in minimal:
+        hm = minimal["healthMonitoring"]
+        if isinstance(hm, dict):
+            tiny_hm: dict[str, Any] = {"truncated": True}
+            if "outcome" in hm:
+                tiny_hm["outcome"] = hm["outcome"]
+            if isinstance(hm.get("abort"), dict) and "kind" in hm["abort"]:
+                tiny_hm["abort"] = {"kind": hm["abort"]["kind"]}
+            minimal["healthMonitoring"] = tiny_hm
+        else:
+            minimal["healthMonitoring"] = {"truncated": True}
     print(_encode(minimal), flush=True)
 
 
@@ -490,7 +641,6 @@ def require_device() -> str:
             "AIL_NPU_DEVICE_ID must be set to a nonnegative integer device id",
             config_category="DEVICE",
             error_category="environment",
-            failover_category="device_unavailable",
         )
     return str(int(raw))
 
@@ -576,12 +726,13 @@ def _validate_device_config(values: dict[str, str], source_root: Path) -> dict[s
         ready = adapter_runtime.check_device_ready(int(device), exclusive=exclusive)
     except adapter_runtime.BlockedEnv as exc:
         msg = str(exc)
-        cat = "RESOURCE" if "busy" in msg.lower() else "DEVICE"
+        cfg_cat, err_cat, cause, occ = _classify_blocked_env_message(msg)
         raise BridgeError(
             msg,
-            config_category=cat,
-            error_category="occupancy" if cat == "RESOURCE" else "environment",
-            failover_category="external_occupancy" if cat == "RESOURCE" else "device_unavailable",
+            config_category=cfg_cat,
+            error_category=err_cat,
+            failover_cause=cause,
+            device_occupancy=occ,
         ) from exc
     cfg["device"] = device
     cfg["exclusive"] = exclusive
@@ -980,12 +1131,18 @@ def _anti_shadowing_exports_bash(
     deps_dir: Path,
     cann_setup: Path,
     ptoas_root: Path,
+    ptoas_exe: Path | None = None,
     evidence_dir: Path | None,
     pypto_build_dir: Path,
     run_tmp: Path,
     device_id: str | None = None,
 ) -> list[str]:
     venv_bin = ail_python.parent
+    resolved_ptoas_exe = ptoas_exe if ptoas_exe is not None else _find_ptoas_exe(ptoas_root)
+    path_entries = [str(venv_bin)]
+    if resolved_ptoas_exe is not None and resolved_ptoas_exe.parent != venv_bin:
+        path_entries.append(str(resolved_ptoas_exe.parent))
+    path_prefix = os.pathsep.join(path_entries)
     qwen_gdn_dir = deps_dir / "pypto-lib" / "models" / "qwen3_8_27b"
     pypto_lib_dir = deps_dir / "pypto-lib"
     py_path_entries = [str(source_root), str(venv_site)]
@@ -1002,7 +1159,7 @@ def _anti_shadowing_exports_bash(
         "set +u",
         f"source {shlex.quote(str(cann_setup))}",
         "set -u",
-        f"export PATH={shlex.quote(str(venv_bin))}:$PATH",
+        f"export PATH={shlex.quote(path_prefix)}:$PATH",
         f'export PYTHONPATH={shlex.quote(py_path_str)}${{PYTHONPATH:+:$PYTHONPATH}}',
         f"export AIL_PYTHON={shlex.quote(str(ail_python))}",
         f"export AIL_CANN_SETUP={shlex.quote(str(cann_setup))}",
@@ -1220,6 +1377,7 @@ def _run_build_route(values: dict[str, str], source_root: Path, timeout: float) 
             deps_dir=deps_dir,
             cann_setup=cann_setup,
             ptoas_root=ptoas_root,
+            ptoas_exe=cfg["ptoas_exe"],
             evidence_dir=ev_dir,
             pypto_build_dir=run_dir / "pypto_build",
             run_tmp=run_dir / "tmp",
@@ -1390,6 +1548,7 @@ def _run_npu_route(
             deps_dir=deps_dir,
             cann_setup=cann_setup,
             ptoas_root=ptoas_root,
+            ptoas_exe=cfg["ptoas_exe"],
             evidence_dir=ev_dir or (run_dir / "ail_evidence"),
             pypto_build_dir=run_dir / "pypto_build",
             run_tmp=run_dir / "tmp",
@@ -1466,14 +1625,16 @@ def _run_npu_route(
                 finally:
                     _, win_payload = finalize_window()
         except device_runtime.DeviceRuntimeError as exc:
+            cause = _classify_device_runtime_cause(exc, health_sink)
             obs_err: dict[str, Any] = {
                 "route": route,
                 "exitCodeZero": False,
                 "error": str(exc),
                 "errorCategory": exc.category,
-                "failoverCategory": exc.category,
                 "healthMonitoring": health_sink,
             }
+            if cause:
+                obs_err["failoverCause"] = cause
             if exc.occupancy is not None:
                 obs_err["deviceOccupancy"] = exc.occupancy
             if win_payload is not None:
@@ -1637,20 +1798,24 @@ def main(argv: list[str] | None = None) -> int:
                 "error": str(exc),
                 "errorCategory": exc.error_category,
             }
-            if exc.failover_category:
-                err_obs["failoverCategory"] = exc.failover_category
+            if exc.failover_cause:
+                err_obs["failoverCause"] = exc.failover_cause
+            if exc.device_occupancy is not None:
+                err_obs["deviceOccupancy"] = exc.device_occupancy
             _emit_json(err_obs)
         _die(exc.EXIT, str(exc))
     except device_runtime.DeviceRuntimeError as exc:
         if is_check:
             _emit_config_observation("DEVICE", str(exc))
         else:
+            cause = _classify_device_runtime_cause(exc)
             err_obs = {
                 "exitCodeZero": False,
                 "error": str(exc),
                 "errorCategory": exc.category,
-                "failoverCategory": exc.category,
             }
+            if cause:
+                err_obs["failoverCause"] = cause
             if exc.occupancy is not None:
                 err_obs["deviceOccupancy"] = exc.occupancy
             _emit_json(err_obs)

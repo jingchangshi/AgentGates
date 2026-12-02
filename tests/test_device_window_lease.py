@@ -230,5 +230,24 @@ class QuarantineIdentityCase(unittest.TestCase):
             self.assertTrue(q_path.is_file(), "unknown identity must preserve quarantine marker")
 
 
+class DeviceOccupancyBlockedEnvCase(unittest.TestCase):
+    """device_occupancy under exclusive=True must surface infra/unknown on BlockedEnv."""
+
+    def test_exclusive_blocked_env_sets_infra_category_and_unknown_occupancy(self):
+        from unittest.mock import patch
+        from agent_gates import adapter_runtime, device_runtime
+
+        with patch.object(
+            adapter_runtime,
+            "processes_on",
+            side_effect=adapter_runtime.BlockedEnv("npu-smi info -m exited 1"),
+        ):
+            self.assertEqual(device_runtime.device_occupancy("2", exclusive=False), "unknown")
+            with self.assertRaises(device_runtime.DeviceRuntimeError) as caught:
+                device_runtime.device_occupancy("2", exclusive=True)
+        self.assertEqual(caught.exception.category, "infra")
+        self.assertEqual(caught.exception.occupancy, "unknown")
+
+
 if __name__ == '__main__':
     unittest.main()

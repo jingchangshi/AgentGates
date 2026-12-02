@@ -613,6 +613,291 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
             with self.assertRaises(gate_mod.BridgeError):
                 gate_mod.machine_values()
 
+    def test_separate_ptoas_root_precedes_cann_on_path(self):
+        # Remove ptoas from venv/bin and install ptoas 0.79 into a separate AIL_NPU_PTOAS_ROOT
+        venv_ptoas = self.venv / "bin" / "ptoas"
+        if venv_ptoas.exists():
+            venv_ptoas.unlink()
+        separate_ptoas = self.root / "separate_ptoas"
+        _write_executable(
+            separate_ptoas / "bin" / "ptoas",
+            "#!/bin/sh\necho 'ptoas 0.79'\n",
+        )
+        sep_env = self.root / "separate_ptoas.env"
+        sep_env.write_text(
+            f"AIL_NPU_PYTHON={self.fake_python}\n"
+            f"AIL_NPU_CANN_SETUP={self.cann_setup}\n"
+            f"AIL_NPU_DEPS_DIR={self.deps}\n"
+            f"AIL_NPU_PTOAS_ROOT={separate_ptoas}\n"
+            "AIL_NPU_BUILD_SUBDIR=build\n"
+            f"AIL_NPU_EVIDENCE_DIR={self.evidence}\n",
+            encoding="utf-8",
+        )
+        eng = self._make_engine()
+        build_receipt = eng.run("ail-npu", self.source, ["ail-npu-build"], env_file=sep_env)
+        self.assertEqual(build_receipt["status"], "PASS", build_receipt)
+        build_obs = build_receipt["gates"][0]["observations"]
+        self.assertTrue(build_obs["noCannShadowing"])
+        self.assertTrue(build_obs["ptoasVerified"])
+        self.assertEqual(
+            build_obs["loadedRuntime"]["ptoasExe"],
+            str((separate_ptoas / "bin" / "ptoas").resolve()),
+        )
+        self.assertEqual(build_obs["loadedRuntime"]["ptoasCliVersion"], "ptoas 0.79")
+
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(self.smi_bin),
+                "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+            },
+            clear=False,
+        ):
+            dev_receipt = eng.run(
+                "ail-npu", self.source, ["ail-npu-device"], env_file=sep_env, device_id="2"
+            )
+        self.assertEqual(dev_receipt["status"], "PASS", dev_receipt)
+        dev_obs = next(g for g in dev_receipt["gates"] if g["gateId"] == "ail-npu-device")["observations"]
+        self.assertTrue(dev_obs["noCannShadowing"])
+        self.assertEqual(
+            dev_obs["loadedRuntime"]["ptoasExe"],
+            str((separate_ptoas / "bin" / "ptoas").resolve()),
+        )
+
+    def test_emit_json_minimal_fallback_retains_observation_checks_and_bounds_size(self):
+        from io import StringIO
+
+        gate_mod = _load_gate()
+        payload = {
+            "route": "megakernel",
+            "exitCodeZero": True,
+            "doctorStrictPassed": True,
+            "loadedRuntimeVerified": True,
+            "noCannShadowing": True,
+            "upstreamLockVerified": True,
+            "testsCollected": 5,
+            "testsPassed": 5,
+            "testsSkipped": 0,
+            "testsFailed": 0,
+            "testsCollectedPositive": True,
+            "notAllSkipped": True,
+            "probePassed": True,
+            "windowOpened": True,
+            "windowReleased": True,
+            "occupancyRecorded": True,
+            "deviceWindow": {
+                "resource": "npu:2",
+                "path": str(self.dev_lock_dir / "npu-2.lock"),
+                "startedAt": "2026-01-01T00:00:00+00:00",
+                "releasedAt": "2026-01-01T00:00:01+00:00",
+                "occupancy": "free",
+                "waited": 0.0,
+                "quarantine": {"reason": "x" * 20000},
+            },
+            "healthMonitoring": {
+                "outcome": "completed",
+                "abort": {"kind": "device_error", "reason": "r" * 2000},
+                "junk": "H" * 70000,
+            },
+            "loadedRuntime": {"blob": "L" * 70000},
+        }
+        buf = StringIO()
+        with patch("sys.stdout", buf):
+            gate_mod._emit_json(payload)
+        raw = buf.getvalue().strip()
+        self.assertLessEqual(len(raw.encode("utf-8")), gate_mod.MAX_STDOUT_BYTES)
+        self.assertLessEqual(len(raw.encode("utf-8")), 65536)
+        emitted = json.loads(raw)
+        for key in (
+            "exitCodeZero",
+            "doctorStrictPassed",
+            "loadedRuntimeVerified",
+            "noCannShadowing",
+            "testsCollected",
+            "testsPassed",
+            "testsSkipped",
+            "testsFailed",
+            "testsCollectedPositive",
+            "notAllSkipped",
+            "probePassed",
+            "windowOpened",
+            "windowReleased",
+            "occupancyRecorded",
+            "deviceWindow",
+        ):
+            self.assertIn(key, emitted, key)
+        self.assertTrue(emitted["windowOpened"])
+        self.assertTrue(emitted["windowReleased"])
+        self.assertTrue(emitted["occupancyRecorded"])
+        self.assertEqual(emitted["healthMonitoring"]["outcome"], "completed")
+        self.assertEqual(emitted["healthMonitoring"]["abort"]["kind"], "device_error")
+
+    def test_post_preflight_blocked_env_failover_alignment(self):
+        eng = self._make_engine()
+        status_stub = api.ExecutionStatus(
+            execution_id="e" * 32,
+            state=api.ExecutionState.FINISHED,
+            workspace="ws",
+            adapter="ail-npu",
+            gates=["ail-npu-device"],
+            run_id="r" * 32,
+            exit_reason="completed",
+            device_id="2",
+        )
+
+        # 1. Preflight passes, then post-preflight npu-smi fails (probe_unavailable)
+        state_file = self.root / "smi_calls.txt"
+        flaky_smi = _write_executable(
+            self.root / "bin" / "flaky-smi",
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(state_file)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "if n > 2:\n"
+            "    sys.stderr.write('smi failure\\n')\n"
+            "    raise SystemExit(1)\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['info', '-m']:\n"
+            "    print('NPU ID  Chip ID  Chip Phy-ID  Chip Name')\n"
+            "    print('0       0        2            Ascend950PR')\n"
+            "elif args[:3] == ['info', '-t', 'proc-mem']:\n"
+            "    print('NPU ID : 0')\n"
+            "    print('No process in device.')\n",
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(flaky_smi),
+            },
+            clear=False,
+        ):
+            rec_probe = eng.run(
+                "ail-npu",
+                self.source,
+                ["ail-npu-device"],
+                env_file=self.env_file,
+                device_id="2",
+                require_exclusive_device=True,
+            )
+        self.assertEqual(rec_probe["status"], "BLOCKED_ENV")
+        gate_probe = next(g for g in rec_probe["gates"] if g["gateId"] == "ail-npu-device")
+        self.assertEqual(gate_probe["observations"]["errorCategory"], "infra")
+        self.assertEqual(gate_probe["observations"]["failoverCause"], "probe_unavailable")
+        self.assertEqual(gate_probe["observations"]["deviceOccupancy"], "unknown")
+        dec_probe = classify_failover_eligibility(status_stub, rec_probe)
+        self.assertTrue(dec_probe.retryable)
+        self.assertEqual(dec_probe.classification, "probe_unavailable")
+
+        # 2. Preflight passes, then post-preflight busy exclusive occupancy -> external_occupancy
+        busy_state = self.root / "smi_busy_calls.txt"
+        busy_smi = _write_executable(
+            self.root / "bin" / "busy-smi",
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(busy_state)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['info', '-m']:\n"
+            "    print('NPU ID  Chip ID  Chip Phy-ID  Chip Name')\n"
+            "    print('0       0        2            Ascend950PR')\n"
+            "elif args[:3] == ['info', '-t', 'proc-mem']:\n"
+            "    print('NPU ID : 0')\n"
+            "    if n > 2:\n"
+            "        print('Process id : 4321  Process name : worker  Process memory(MB) : 512')\n"
+            "    else:\n"
+            "        print('No process in device.')\n",
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(busy_smi),
+            },
+            clear=False,
+        ):
+            rec_busy = eng.run(
+                "ail-npu",
+                self.source,
+                ["ail-npu-device"],
+                env_file=self.env_file,
+                device_id="2",
+                require_exclusive_device=True,
+            )
+        self.assertEqual(rec_busy["status"], "BLOCKED_ENV")
+        gate_busy = next(g for g in rec_busy["gates"] if g["gateId"] == "ail-npu-device")
+        self.assertEqual(gate_busy["observations"]["errorCategory"], "occupancy")
+        self.assertEqual(gate_busy["observations"]["failoverCause"], "external_occupancy")
+        self.assertEqual(gate_busy["observations"]["deviceOccupancy"], "shared(1)")
+        dec_busy = classify_failover_eligibility(status_stub, rec_busy)
+        self.assertTrue(dec_busy.retryable)
+        self.assertEqual(dec_busy.classification, "external_occupancy")
+
+        # 3. open_device_window BlockedEnv from device_occupancy under exclusive=1 (post-_validate_device_config)
+        win_state = self.root / "smi_win_calls.txt"
+        win_smi = _write_executable(
+            self.root / "bin" / "win-smi",
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(win_state)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "if n > 4:\n"
+            "    sys.stderr.write('window smi failure\\n')\n"
+            "    raise SystemExit(1)\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['info', '-m']:\n"
+            "    print('NPU ID  Chip ID  Chip Phy-ID  Chip Name')\n"
+            "    print('0       0        2            Ascend950PR')\n"
+            "elif args[:3] == ['info', '-t', 'proc-mem']:\n"
+            "    print('NPU ID : 0')\n"
+            "    print('No process in device.')\n",
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(win_smi),
+            },
+            clear=False,
+        ):
+            rec_win = eng.run(
+                "ail-npu",
+                self.source,
+                ["ail-npu-device"],
+                env_file=self.env_file,
+                device_id="2",
+                require_exclusive_device=True,
+            )
+        self.assertEqual(rec_win["status"], "BLOCKED_ENV")
+        gate_win = next(g for g in rec_win["gates"] if g["gateId"] == "ail-npu-device")
+        self.assertEqual(gate_win["observations"]["errorCategory"], "infra")
+        self.assertEqual(gate_win["observations"]["failoverCause"], "probe_unavailable")
+        self.assertEqual(gate_win["observations"]["deviceOccupancy"], "unknown")
+        dec_win = classify_failover_eligibility(status_stub, rec_win)
+        self.assertTrue(dec_win.retryable)
+        self.assertEqual(dec_win.classification, "probe_unavailable")
+
+        # 4. Direct _classify_device_runtime_cause coverage for missing and shared occupancy
+        gate_mod = _load_gate()
+        exc_probe = device_runtime.DeviceRuntimeError(
+            "npu-smi info -m exited 1: failed",
+            category="infra",
+            occupancy="unknown",
+        )
+        self.assertEqual(gate_mod._classify_device_runtime_cause(exc_probe), "probe_unavailable")
+        exc_missing = device_runtime.DeviceRuntimeError(
+            "no Ascend NPU mapped for device index 2 in `npu-smi info -m`",
+            category="infra",
+            occupancy="unknown",
+        )
+        self.assertEqual(gate_mod._classify_device_runtime_cause(exc_missing), "device_missing")
+        exc_busy = device_runtime.DeviceRuntimeError(
+            "device npu:2 is shared(2) and AIL_NPU_REQUIRE_EXCLUSIVE_DEVICE is set",
+            category="occupancy",
+            occupancy="shared(2)",
+        )
+        self.assertEqual(gate_mod._classify_device_runtime_cause(exc_busy), "external_occupancy")
+
 
 if __name__ == "__main__":
     unittest.main()
