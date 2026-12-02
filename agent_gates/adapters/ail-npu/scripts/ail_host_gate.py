@@ -51,6 +51,15 @@ NOT_MACHINE_KEYS = frozenset({
 _ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SAFE_BUILD_SUBDIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SAFE_PYTEST_NODE_RE = re.compile(r"^[A-Za-z0-9_.\[\],:/-]+$")
+
+P1_GDN_TEST_FILES = (
+    "tests/p1/test_gdn_prefill_a5.py",
+    "tests/p1/test_gdn_decode_a5.py",
+    "tests/p1/test_gdn_block_resident.py",
+)
+MK2_TEST_FILE = "tests/probes/test_mk2_gdn.py"
+MK2_RUNNER_REL = "experiments/megakernel/run_mk2.py"
 
 _CANN_ENV_VARS_TO_STRIP = (
     "ASCEND_HOME_PATH",
@@ -1583,12 +1592,104 @@ def _run_build_route(values: dict[str, str], source_root: Path, timeout: float) 
         return (0 if all_ok else 1), obs
 
 
+def _resolve_gdn_pytest_targets(source_root: Path) -> list[str]:
+    targets = ["tests/probes/test_gdn.py"]
+    raw_override = (os.environ.get("AIL_P1_PYTEST_TARGET") or "").strip()
+    if raw_override:
+        resolved_root = source_root.resolve()
+        p1_root = (resolved_root / "tests" / "p1").resolve()
+        added = 0
+        for raw_item in raw_override.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            file_part, sep, node_part = item.partition("::")
+            candidate = (resolved_root / file_part).resolve()
+            if not candidate.is_relative_to(p1_root) or not candidate.is_file():
+                raise BridgeError(
+                    f"AIL_P1_PYTEST_TARGET must name existing file(s) under tests/p1: {item!r}",
+                    config_category="CONFIG",
+                )
+            if sep and (not node_part or not _SAFE_PYTEST_NODE_RE.fullmatch(node_part)):
+                raise BridgeError(
+                    f"AIL_P1_PYTEST_TARGET has invalid node id: {item!r}",
+                    config_category="CONFIG",
+                )
+            rel_file = candidate.relative_to(resolved_root).as_posix()
+            targets.append(f"{rel_file}::{node_part}" if sep else rel_file)
+            added += 1
+        if added == 0:
+            raise BridgeError(
+                "AIL_P1_PYTEST_TARGET specified no valid targets",
+                config_category="CONFIG",
+            )
+        return targets
+    for rel_path in P1_GDN_TEST_FILES:
+        if (source_root / rel_path).is_file():
+            targets.append(rel_path)
+    return targets
+
+
+def _resolve_megakernel_targets(source_root: Path) -> tuple[list[str], bool, list[str]]:
+    pytest_targets = ["tests/probes/test_mk0_mk1.py"]
+    if (source_root / MK2_TEST_FILE).is_file():
+        pytest_targets.append(MK2_TEST_FILE)
+    mk2_runner = source_root / MK2_RUNNER_REL
+    has_mk2_runner = mk2_runner.is_file()
+    mk2_extra_flags: list[str] = []
+    if has_mk2_runner:
+        src = mk2_runner.read_text(encoding="utf-8", errors="replace")
+        if "--evidence-dir" in src:
+            mk2_extra_flags.append("--evidence-dir")
+        if "--json-out" in src:
+            mk2_extra_flags.append("--json-out")
+    return pytest_targets, has_mk2_runner, mk2_extra_flags
+
+
+def _eval_mk2_report(mk2_json: Path) -> tuple[bool, bool]:
+    """Return (ok, explicit_fail) from an optional mk2_report.json."""
+    try:
+        data = json.loads(mk2_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False, False
+    if not isinstance(data, dict):
+        return False, False
+    explicit_fail = False
+    ok = True
+    if isinstance(data.get("runs"), list):
+        runs = [r for r in data["runs"] if isinstance(r, dict)]
+        if any(r.get("status") == "FAIL" for r in runs):
+            explicit_fail = True
+        if not any(r.get("status") == "PASS" for r in runs):
+            ok = False
+    if isinstance(data.get("passed"), bool):
+        if not data["passed"]:
+            explicit_fail = True
+            ok = False
+    if isinstance(data.get("status"), str):
+        st = data["status"].upper()
+        if st == "FAIL":
+            explicit_fail = True
+        if st != "PASS":
+            ok = False
+    return ok, explicit_fail
+
+
 def _run_npu_route(
     route: str,
     values: dict[str, str],
     source_root: Path,
     timeout: float,
 ) -> tuple[int, dict[str, Any]]:
+    gdn_pytest_targets: list[str] = []
+    mk_pytest_targets: list[str] = []
+    has_mk2_runner = False
+    mk2_extra_flags: list[str] = []
+    if route == "gdn":
+        gdn_pytest_targets = _resolve_gdn_pytest_targets(source_root)
+    elif route == "megakernel":
+        mk_pytest_targets, has_mk2_runner, mk2_extra_flags = _resolve_megakernel_targets(source_root)
+
     cfg = _validate_device_config(values, source_root)
     ail_python: Path = cfg["python"]
     deps_dir: Path = cfg["deps_dir"]
@@ -1663,8 +1764,9 @@ def _run_npu_route(
             bash_lines.append(pytest_cmd)
         elif route == "megakernel":
             mk_ev = (ev_dir / "mk") if ev_dir is not None else (run_dir / "ail_evidence" / "mk")
+            mk_pytest_cmd = " ".join(shlex.quote(t) for t in mk_pytest_targets)
             bash_lines.append(
-                f"{shlex.quote(str(ail_python))} -m pytest tests/probes/test_mk0_mk1.py -v --color=no "
+                f"{shlex.quote(str(ail_python))} -m pytest {mk_pytest_cmd} -v --color=no "
                 f"{cache_opt} {basetemp_opt} > {shlex.quote(str(pytest_log_path))} 2>&1"
             )
             bash_lines.append(
@@ -1673,10 +1775,27 @@ def _run_npu_route(
                 f"--json-out {shlex.quote(str(run_dir / 'mk1_report.json'))} "
                 f"> {shlex.quote(str(probe_log_path))} 2>&1"
             )
+            if has_mk2_runner:
+                mk2_args = [
+                    shlex.quote(str(ail_python)),
+                    "-m",
+                    "experiments.megakernel.run_mk2",
+                    "--npu",
+                    "--warmup",
+                    "5",
+                    "--rounds",
+                    "20",
+                ]
+                if "--evidence-dir" in mk2_extra_flags:
+                    mk2_args.extend(["--evidence-dir", shlex.quote(str(mk_ev))])
+                if "--json-out" in mk2_extra_flags:
+                    mk2_args.extend(["--json-out", shlex.quote(str(run_dir / "mk2_report.json"))])
+                bash_lines.append(" ".join(mk2_args) + f" >> {shlex.quote(str(probe_log_path))} 2>&1")
         elif route == "gdn":
             gdn_ev = ev_dir if ev_dir is not None else (run_dir / "ail_evidence")
+            gdn_pytest_cmd = " ".join(shlex.quote(t) for t in gdn_pytest_targets)
             bash_lines.append(
-                f"{shlex.quote(str(ail_python))} -m pytest tests/probes/test_gdn.py -v --color=no "
+                f"{shlex.quote(str(ail_python))} -m pytest {gdn_pytest_cmd} -v --color=no "
                 f"{cache_opt} {basetemp_opt} > {shlex.quote(str(pytest_log_path))} 2>&1"
             )
             bash_lines.append(
@@ -1737,6 +1856,13 @@ def _run_npu_route(
                         )
                     except json.JSONDecodeError:
                         mk_failed = False
+                if has_mk2_runner:
+                    mk_ev_dir = (ev_dir / "mk") if ev_dir is not None else (run_dir / "ail_evidence" / "mk")
+                    for cand in (run_dir / "mk2_report.json", mk_ev_dir / "mk2_report.json"):
+                        if cand.is_file():
+                            _, mk2_exp_fail = _eval_mk2_report(cand)
+                            if mk2_exp_fail:
+                                mk_failed = True
             gdn_failed = route == "gdn" and "passed=False" in probe_text
             combined_out = (
                 pytest_text
@@ -1843,6 +1969,17 @@ def _run_npu_route(
                     probe_ok = False
             else:
                 probe_ok = False
+            if probe_ok and has_mk2_runner:
+                if completed.returncode != 0 or "passed=False" in probe_text:
+                    probe_ok = False
+                else:
+                    mk_ev_dir = (ev_dir / "mk") if ev_dir is not None else (run_dir / "ail_evidence" / "mk")
+                    for cand in (run_dir / "mk2_report.json", mk_ev_dir / "mk2_report.json"):
+                        if cand.is_file():
+                            mk2_ok, _ = _eval_mk2_report(cand)
+                            if not mk2_ok:
+                                probe_ok = False
+                                break
         elif route == "gdn":
             probe_ok = completed.returncode == 0 and "passed=True" in probe_text
 
@@ -1884,6 +2021,9 @@ def _run_npu_route(
         }
         if route in {"megakernel", "gdn"}:
             obs["probePassed"] = probe_ok
+            obs["pytestTargets"] = gdn_pytest_targets if route == "gdn" else mk_pytest_targets
+            if route == "megakernel":
+                obs["mk2RunnerDetected"] = has_mk2_runner
             if probe_text:
                 obs["probeSummary"] = "\n".join(probe_text.splitlines()[-25:])
         if not all_ok:

@@ -1317,6 +1317,197 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         self.assertTrue(any("deps:" in msg for msg in observed_busy))
         self.assertTrue(any("venv:" in msg for msg in observed_busy))
 
+    def test_gdn_route_discovers_existing_p1_tests_and_honors_override(self):
+        eng = self._make_engine()
+        trace_file = self.root / "gdn_trace.jsonl"
+        (self.source / "experiments" / "gdn").mkdir(parents=True, exist_ok=True)
+        (self.source / "experiments" / "__init__.py").write_text("", encoding="utf-8")
+        (self.source / "experiments" / "gdn" / "__init__.py").write_text("", encoding="utf-8")
+        (self.source / "experiments" / "gdn" / "run_gdn.py").write_text(
+            "import json, os, sys\n"
+            "trace = os.environ.get('AIL_TEST_TRACE_FILE')\n"
+            "if trace:\n"
+            "    with open(trace, 'a') as f:\n"
+            "        f.write(json.dumps({'cmd': 'run_gdn', 'argv': sys.argv[1:]}) + '\\n')\n"
+            "print('P0-GDN mode=npu passed=True npu_status=PASS')\n",
+            encoding="utf-8",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(self.smi_bin),
+                "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+                "AIL_TEST_TRACE_FILE": str(trace_file),
+            },
+            clear=False,
+        ):
+            # 1. AIL@main (no tests/p1/test_gdn_*.py) runs probes/test_gdn.py + run_gdn
+            rec_main = eng.run("ail-npu", self.source, ["ail-npu-gdn"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_main["status"], "PASS", rec_main)
+            gdn_obs = next(g for g in rec_main["gates"] if g["gateId"] == "ail-npu-gdn")["observations"]
+            self.assertEqual(gdn_obs["pytestTargets"], ["tests/probes/test_gdn.py"])
+            self.assertTrue(gdn_obs["probePassed"])
+
+            # 2. Partial worktree with only test_gdn_prefill_a5.py
+            p1_dir = self.source / "tests" / "p1"
+            p1_dir.mkdir(parents=True, exist_ok=True)
+            (p1_dir / "test_gdn_prefill_a5.py").write_text("# prefill\n", encoding="utf-8")
+            rec_partial = eng.run("ail-npu", self.source, ["ail-npu-gdn"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_partial["status"], "PASS", rec_partial)
+            obs_partial = next(g for g in rec_partial["gates"] if g["gateId"] == "ail-npu-gdn")["observations"]
+            self.assertEqual(
+                obs_partial["pytestTargets"],
+                ["tests/probes/test_gdn.py", "tests/p1/test_gdn_prefill_a5.py"],
+            )
+
+            # 3. Full P1 repo with all 3 P1 A5 test files
+            (p1_dir / "test_gdn_decode_a5.py").write_text("# decode\n", encoding="utf-8")
+            (p1_dir / "test_gdn_block_resident.py").write_text("# block\n", encoding="utf-8")
+            rec_full = eng.run("ail-npu", self.source, ["ail-npu-gdn"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_full["status"], "PASS", rec_full)
+            obs_full = next(g for g in rec_full["gates"] if g["gateId"] == "ail-npu-gdn")["observations"]
+            self.assertEqual(
+                obs_full["pytestTargets"],
+                [
+                    "tests/probes/test_gdn.py",
+                    "tests/p1/test_gdn_prefill_a5.py",
+                    "tests/p1/test_gdn_decode_a5.py",
+                    "tests/p1/test_gdn_block_resident.py",
+                ],
+            )
+
+            # 4. AIL_P1_PYTEST_TARGET narrows P1 tests while preserving test_gdn.py + run_gdn
+            with patch.dict(
+                os.environ,
+                {"AIL_P1_PYTEST_TARGET": "tests/p1/test_gdn_decode_a5.py::test_step"},
+                clear=False,
+            ):
+                rec_override = eng.run("ail-npu", self.source, ["ail-npu-gdn"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_override["status"], "PASS", rec_override)
+            obs_ov = next(g for g in rec_override["gates"] if g["gateId"] == "ail-npu-gdn")["observations"]
+            self.assertEqual(
+                obs_ov["pytestTargets"],
+                ["tests/probes/test_gdn.py", "tests/p1/test_gdn_decode_a5.py::test_step"],
+            )
+
+            # 5. Traversal in AIL_P1_PYTEST_TARGET is rejected as BLOCKED_ENV
+            with patch.dict(
+                os.environ,
+                {"AIL_P1_PYTEST_TARGET": "../secrets.py"},
+                clear=False,
+            ):
+                rec_bad_target = eng.run("ail-npu", self.source, ["ail-npu-gdn"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_bad_target["status"], "BLOCKED_ENV", rec_bad_target)
+
+            # 6. Failure inside a P1 test fails the gate with testsFailed > 0
+            orig_pytest = (self.venv_site / "pytest.py").read_text(encoding="utf-8")
+            (self.venv_site / "pytest.py").write_text(
+                orig_pytest
+                + "\nif any('test_gdn_decode_a5.py' in a for a in sys.argv):\n"
+                + "    print('1 failed, 4 passed in 0.01s')\n"
+                + "    raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            try:
+                rec_fail = eng.run("ail-npu", self.source, ["ail-npu-gdn"], env_file=self.env_file, device_id="2")
+            finally:
+                (self.venv_site / "pytest.py").write_text(orig_pytest, encoding="utf-8")
+            self.assertEqual(rec_fail["status"], "FAIL", rec_fail)
+            obs_fail = next(g for g in rec_fail["gates"] if g["gateId"] == "ail-npu-gdn")["observations"]
+            self.assertEqual(obs_fail["testsFailed"], 1)
+            self.assertFalse(obs_fail["exitCodeZero"])
+
+    def test_megakernel_route_runs_mk2_when_present_without_breaking_main(self):
+        eng = self._make_engine()
+        trace_file = self.root / "mk_trace.jsonl"
+        mk_dir = self.source / "experiments" / "megakernel"
+        mk_dir.mkdir(parents=True, exist_ok=True)
+        (self.source / "experiments" / "__init__.py").write_text("", encoding="utf-8")
+        (mk_dir / "__init__.py").write_text("", encoding="utf-8")
+        (mk_dir / "run_mk1.py").write_text(
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "trace = os.environ.get('AIL_TEST_TRACE_FILE')\n"
+            "if trace:\n"
+            "    with open(trace, 'a') as f:\n"
+            "        f.write(json.dumps({'cmd': 'run_mk1', 'argv': sys.argv[1:]}) + '\\n')\n"
+            "idx = sys.argv.index('--json-out')\n"
+            "Path(sys.argv[idx + 1]).write_text(json.dumps({'runs': [{'status': 'PASS'}]}), encoding='utf-8')\n"
+            "print('MK1 PASS')\n",
+            encoding="utf-8",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(self.smi_bin),
+                "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+                "AIL_TEST_TRACE_FILE": str(trace_file),
+            },
+            clear=False,
+        ):
+            # 1. AIL@main (no MK2 files)
+            rec_main = eng.run("ail-npu", self.source, ["ail-npu-megakernel"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_main["status"], "PASS", rec_main)
+            obs_main = next(g for g in rec_main["gates"] if g["gateId"] == "ail-npu-megakernel")["observations"]
+            self.assertEqual(obs_main["pytestTargets"], ["tests/probes/test_mk0_mk1.py"])
+            self.assertFalse(obs_main["mk2RunnerDetected"])
+            self.assertTrue(obs_main["probePassed"])
+
+            # 2. MK2 test + runner with --evidence-dir and --json-out
+            (self.source / "tests" / "probes").mkdir(parents=True, exist_ok=True)
+            (self.source / "tests" / "probes" / "test_mk2_gdn.py").write_text("# mk2\n", encoding="utf-8")
+            (mk_dir / "run_mk2.py").write_text(
+                "import argparse, json, os, sys\nfrom pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--npu', action='store_true')\n"
+                "p.add_argument('--warmup', type=int)\n"
+                "p.add_argument('--rounds', type=int)\n"
+                "p.add_argument('--evidence-dir')\n"
+                "p.add_argument('--json-out')\n"
+                "args = p.parse_args()\n"
+                "trace = os.environ.get('AIL_TEST_TRACE_FILE')\n"
+                "if trace:\n"
+                "    with open(trace, 'a') as f:\n"
+                "        f.write(json.dumps({'cmd': 'run_mk2', 'argv': sys.argv[1:]}) + '\\n')\n"
+                "Path(args.json_out).write_text(json.dumps({'status': 'PASS', 'passed': True}), encoding='utf-8')\n"
+                "print('MK2 passed=True')\n",
+                encoding="utf-8",
+            )
+            rec_mk2 = eng.run("ail-npu", self.source, ["ail-npu-megakernel"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_mk2["status"], "PASS", rec_mk2)
+            obs_mk2 = next(g for g in rec_mk2["gates"] if g["gateId"] == "ail-npu-megakernel")["observations"]
+            self.assertEqual(
+                obs_mk2["pytestTargets"],
+                ["tests/probes/test_mk0_mk1.py", "tests/probes/test_mk2_gdn.py"],
+            )
+            self.assertTrue(obs_mk2["mk2RunnerDetected"])
+            self.assertTrue(obs_mk2["probePassed"])
+            events = [json.loads(line) for line in trace_file.read_text().splitlines()]
+            mk2_events = [e for e in events if e["cmd"] == "run_mk2"]
+            self.assertEqual(len(mk2_events), 1)
+            self.assertIn("--npu", mk2_events[0]["argv"])
+            self.assertIn("--evidence-dir", mk2_events[0]["argv"])
+            self.assertIn("--json-out", mk2_events[0]["argv"])
+
+            # 3. Minimal run_mk2 without optional flags that fails -> gate FAIL
+            (mk_dir / "run_mk2.py").write_text(
+                "import argparse\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--npu', action='store_true')\n"
+                "p.add_argument('--warmup', type=int)\n"
+                "p.add_argument('--rounds', type=int)\n"
+                "p.parse_args()\n"
+                "print('MK2 passed=False')\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            rec_mk2_fail = eng.run("ail-npu", self.source, ["ail-npu-megakernel"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_mk2_fail["status"], "FAIL", rec_mk2_fail)
+            obs_mk2_fail = next(g for g in rec_mk2_fail["gates"] if g["gateId"] == "ail-npu-megakernel")["observations"]
+            self.assertFalse(obs_mk2_fail["probePassed"])
+            self.assertFalse(obs_mk2_fail["exitCodeZero"])
+
 
 if __name__ == "__main__":
     unittest.main()
