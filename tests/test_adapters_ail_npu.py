@@ -23,7 +23,7 @@ PATCH_FILE = AIL_PACK / "patches" / "simpler_cann930_ccu_namespace.patch"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agent_gates import device_runtime, engine, machine_env  # noqa: E402
+from agent_gates import device_runtime, engine, locking, machine_env  # noqa: E402
 from agent_gates.evidence import EvidenceStore  # noqa: E402
 from agent_gates.failover import classify_failover_eligibility  # noqa: E402
 from agent_gates.locking import lock_path  # noqa: E402
@@ -1243,6 +1243,79 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         )
         self.assertFalse(dec.retryable)
         self.assertEqual(dec.classification, "fail")
+
+    def test_shared_deps_and_venv_locks_prevent_concurrent_worktree_races(self):
+        eng = self._make_engine()
+        deps_res = f"deps:{os.path.realpath(str(self.deps))}"
+        venv_res = f"venv:{os.path.realpath(str(self.venv))}"
+
+        # 1. During execution, ail-npu holds both deps:<path> and venv:<path> leases in lock_root.
+        observed_busy = []
+        orig_pytest = (self.venv_site / "pytest.py").read_text(encoding="utf-8")
+        probe_code = (
+            orig_pytest
+            + "\nimport fcntl, os\n"
+            + f"for p in ({str(lock_path(deps_res, self.lock_dir))!r}, {str(lock_path(venv_res, self.lock_dir))!r}):\n"
+            + "    fd = os.open(p, os.O_RDWR)\n"
+            + "    try:\n"
+            + "        try:\n"
+            + "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            + "            raise AssertionError(f'expected shared lock held: {p}')\n"
+            + "        except BlockingIOError:\n"
+            + "            pass\n"
+            + "    finally:\n"
+            + "        os.close(fd)\n"
+        )
+        (self.venv_site / "pytest.py").write_text(probe_code, encoding="utf-8")
+        try:
+            receipt = eng.run("ail-npu", self.source, ["ail-npu-cpu"], env_file=self.env_file)
+            self.assertEqual(receipt["status"], "PASS", receipt)
+        finally:
+            (self.venv_site / "pytest.py").write_text(orig_pytest, encoding="utf-8")
+
+        # 2. A concurrent run from another linked worktree targeting the same deps/venv is blocked
+        #    with LockBusy, and failover classifies deps:/venv: busy as non-retryable.
+        eng.build_lock_timeout = 0.05
+        source_wt2 = self.root / "AIL-wt2"
+        _init_git_repo(source_wt2, {"README.md": "wt2\n"})
+        for res in (deps_res, venv_res):
+            with locking.ResourceLock(res, root=self.lock_dir, timeout=0.0):
+                blocked_rec = eng.run("ail-npu", source_wt2, ["ail-npu-cpu"], env_file=self.env_file)
+            self.assertEqual(blocked_rec["status"], "BLOCKED_ENV", blocked_rec)
+            failure_msg = blocked_rec["gates"][0]["failures"][0]
+            self.assertIn("resource busy:", failure_msg)
+            observed_busy.append(failure_msg)
+            dec_receipt = classify_failover_eligibility(
+                api.ExecutionStatus(
+                    execution_id="c" * 32,
+                    state=api.ExecutionState.FINISHED,
+                    workspace="ail",
+                    adapter="ail-npu",
+                    gates=["ail-npu-cpu"],
+                    run_id=blocked_rec["runId"],
+                    exit_reason="completed",
+                    device_id=None,
+                ),
+                blocked_rec,
+            )
+            self.assertFalse(dec_receipt.retryable)
+            dec_worker = classify_failover_eligibility(
+                api.ExecutionStatus(
+                    execution_id="d" * 32,
+                    state=api.ExecutionState.FINISHED,
+                    workspace="ail",
+                    adapter="ail-npu",
+                    gates=["ail-npu-build"],
+                    run_id=None,
+                    exit_reason=f"RESOURCE_BUSY: {failure_msg}",
+                    device_id=None,
+                ),
+                None,
+            )
+            self.assertFalse(dec_worker.retryable)
+            self.assertEqual(dec_worker.classification, "non_device_resource_busy")
+        self.assertTrue(any("deps:" in msg for msg in observed_busy))
+        self.assertTrue(any("venv:" in msg for msg in observed_busy))
 
 
 if __name__ == "__main__":

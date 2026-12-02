@@ -259,6 +259,27 @@ def configuration(manifest, env):
             "inheritedEnvironmentSha256": hashlib.sha256(inherited.encode()).hexdigest()}
 
 
+def _shared_toolchain_resources(manifest: Manifest, env) -> list[str]:
+    """Return shared deps/venv lease keys for adapters that consume shared host toolchains."""
+    if manifest.id != "ail-npu":
+        return []
+    values: dict[str, str] = {}
+    if manifest.id in machine_env.ADAPTERS:
+        try:
+            values = machine_env.read(manifest.id, env, env_file=None).values
+        except machine_env.MachineEnvError:
+            values = {}
+    deps_raw = (values.get("AIL_NPU_DEPS_DIR") or env.get("AIL_NPU_DEPS_DIR") or "").strip()
+    py_raw = (values.get("AIL_NPU_PYTHON") or env.get("AIL_NPU_PYTHON") or "").strip()
+    extra: list[str] = []
+    if deps_raw:
+        extra.append("deps:" + os.path.realpath(deps_raw))
+    if py_raw:
+        venv_dir = Path(os.path.abspath(py_raw)).parent.parent
+        extra.append("venv:" + os.path.realpath(str(venv_dir)))
+    return extra
+
+
 def build_directory(source: Path, manifest: Manifest, env) -> Path:
     """The build tree a run will write, resolved from the Adapter's machine file.
 
@@ -635,6 +656,7 @@ class Engine:
             # build cannot describe two different trees.
             build = build_directory(source, manifest, env)
             resources.append("build:" + str(build))
+            resources.extend(_shared_toolchain_resources(manifest, env))
             variable, windows = device_lease_plan(manifest, order, source)
             device_resource = None
             device_root = None
