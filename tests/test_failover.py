@@ -70,13 +70,17 @@ class ClassifyFailoverTests(unittest.TestCase):
         )
 
     def test_confirmed_device_infra_causes_are_retryable(self):
-        # 1. RESOURCE_BUSY from worker LockBusy
-        res_busy = classify_failover_eligibility(
-            self._status(run_id=None, exit_reason="RESOURCE_BUSY: resource busy: npu:2"),
-            None,
-        )
-        self.assertTrue(res_busy.retryable)
-        self.assertEqual(res_busy.classification, "device_lease_busy")
+        # 1. RESOURCE_BUSY from worker LockBusy (space and underscore forms)
+        for reason in (
+            "RESOURCE_BUSY: resource busy: npu:2",
+            "RESOURCE_BUSY: npu:2",
+        ):
+            res_busy = classify_failover_eligibility(
+                self._status(run_id=None, exit_reason=reason),
+                None,
+            )
+            self.assertTrue(res_busy.retryable, reason)
+            self.assertEqual(res_busy.classification, "device_lease_busy", reason)
 
         # 2. Whole-recipe LockBusy inside Engine.run receipt
         receipt_busy = {
@@ -153,6 +157,9 @@ class ClassifyFailoverTests(unittest.TestCase):
             "RESOURCE_BUSY: resource busy: build:/repo/build",
             "RESOURCE_BUSY: resource busy: msprof:/tmp/lock",
             "RESOURCE_BUSY: resource busy: unknown",
+            "RESOURCE_BUSY: msprof:0",
+            "RESOURCE_BUSY: build:lock",
+            "RESOURCE_BUSY: source:lock",
         ):
             dec_busy = classify_failover_eligibility(
                 self._status(run_id=None, exit_reason=non_dev),

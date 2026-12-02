@@ -1053,6 +1053,98 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         self.assertEqual(obs2["simplerPatch"]["status"], "already_applied")
         self.assertFalse(obs2["simplerPatch"]["appliedNow"])
 
+    def test_build_route_recovers_fresh_venv_missing_pypto_simpler_and_ptoas(self):
+        # Case D: prebuilt .ail_deps has libhost_runtime.so, while fresh venv is missing
+        # pypto, simpler, and ptoas. Pre-build stack_check must still detect missing imports.
+        pypto_pkg = self.venv_site / "pypto"
+        simpler_pkg = self.venv_site / "simpler"
+        ptoas_pkg = self.venv_site / "ptoas"
+        shutil.rmtree(pypto_pkg)
+        shutil.rmtree(simpler_pkg)
+        shutil.rmtree(ptoas_pkg)
+        ptoas_bin = self.venv / "bin" / "ptoas"
+        ptoas_bin.unlink()
+
+        pip_trace = self.root / "pip_calls_case_d.jsonl"
+        (self.venv_site / "pip.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            f"Path({str(pip_trace)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"pypto_pkg = Path({str(pypto_pkg)!r})\n"
+            f"simpler_pkg = Path({str(simpler_pkg)!r})\n"
+            f"ptoas_pkg = Path({str(ptoas_pkg)!r})\n"
+            f"ptoas_bin = Path({str(ptoas_bin)!r})\n"
+            "if any(a.endswith('/pypto') for a in sys.argv):\n"
+            "    pypto_pkg.mkdir(parents=True, exist_ok=True)\n"
+            "    (pypto_pkg / '__init__.py').write_text('__version__ = \"0.99.0\"\\n')\n"
+            "if any('runtime' in a for a in sys.argv):\n"
+            "    simpler_pkg.mkdir(parents=True, exist_ok=True)\n"
+            "    (simpler_pkg / '__init__.py').write_text('__version__ = \"0.99.0\"\\n')\n"
+            "if any('ptoas-' in a and a.endswith('.whl') for a in sys.argv):\n"
+            "    ptoas_pkg.mkdir(parents=True, exist_ok=True)\n"
+            "    (ptoas_pkg / '__init__.py').write_text('__version__ = \"0.79\"\\n')\n"
+            "    ptoas_bin.write_text('#!/bin/sh\\necho \"ptoas 0.79\"\\n')\n"
+            "    ptoas_bin.chmod(0o755)\n",
+            encoding="utf-8",
+        )
+        eng = self._make_engine()
+        receipt = eng.run("ail-npu", self.source, ["ail-npu-build"], env_file=self.env_file)
+        self.assertEqual(receipt["status"], "PASS", receipt)
+        obs = receipt["gates"][0]["observations"]
+        self.assertTrue(obs["rebuiltNow"])
+        self.assertTrue(obs["simplerBuildVerified"])
+        self.assertTrue(obs["ptoasVerified"])
+        self.assertTrue(obs["loadedRuntimeVerified"])
+        calls = [json.loads(line) for line in pip_trace.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        for call in calls:
+            self.assertIn("--no-index", call)
+        self.assertTrue(any("--force-reinstall" in c and "--no-deps" in c for c in calls))
+
+    def test_build_route_recovers_missing_so_and_wrong_ptoas_version(self):
+        # Case E: libhost_runtime.so missing AND venv/bin/ptoas has wrong version 0.76.
+        so_path = (
+            self.simpler_repo / "build" / "lib" / "a5" / "onboard"
+            / "percounter" / "libhost_runtime.so"
+        )
+        orig_so = so_path.read_bytes()
+        so_path.unlink()
+
+        ptoas_pkg = self.venv_site / "ptoas"
+        ptoas_bin = self.venv / "bin" / "ptoas"
+        ptoas_bin.write_text("#!/bin/sh\necho 'ptoas 0.76'\n", encoding="utf-8")
+        ptoas_bin.chmod(0o755)
+
+        pip_trace = self.root / "pip_calls_case_e.jsonl"
+        (self.venv_site / "pip.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            f"Path({str(pip_trace)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"so_target = Path({str(so_path)!r})\n"
+            f"ptoas_pkg = Path({str(ptoas_pkg)!r})\n"
+            f"ptoas_bin = Path({str(ptoas_bin)!r})\n"
+            "if any('runtime' in a for a in sys.argv):\n"
+            "    so_target.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"    so_target.write_bytes({orig_so!r})\n"
+            "if any('ptoas-' in a and a.endswith('.whl') for a in sys.argv):\n"
+            "    ptoas_pkg.mkdir(parents=True, exist_ok=True)\n"
+            "    (ptoas_pkg / '__init__.py').write_text('__version__ = \"0.79\"\\n')\n"
+            "    ptoas_bin.write_text('#!/bin/sh\\necho \"ptoas 0.79\"\\n')\n"
+            "    ptoas_bin.chmod(0o755)\n",
+            encoding="utf-8",
+        )
+        eng = self._make_engine()
+        receipt = eng.run("ail-npu", self.source, ["ail-npu-build"], env_file=self.env_file)
+        self.assertEqual(receipt["status"], "PASS", receipt)
+        obs = receipt["gates"][0]["observations"]
+        self.assertTrue(obs["rebuiltNow"])
+        self.assertTrue(obs["simplerBuildVerified"])
+        self.assertTrue(obs["ptoasVerified"])
+        self.assertTrue(obs["loadedRuntimeVerified"])
+        calls = [json.loads(line) for line in pip_trace.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        for call in calls:
+            self.assertIn("--no-index", call)
+        self.assertTrue(any("--force-reinstall" in c and "--no-deps" in c for c in calls))
+
     def test_build_route_rejects_dirty_pto_isa_and_pypto_lib(self):
         eng = self._make_engine()
         dirty_file = self.pto_isa_repo / "dirty_untracked.txt"

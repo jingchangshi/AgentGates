@@ -86,7 +86,7 @@ _NON_DEVICE_ONLY_HINTS = (
     "probe_env_error",
 )
 
-_DEVICE_RESOURCE_BUSY_RE = re.compile(r"\bresource busy:\s*npu:[0-9]+\b")
+_DEVICE_RESOURCE_BUSY_RE = re.compile(r"\bresource[_ ]busy:\s*npu:[0-9]+\b")
 _NON_DEVICE_HINT_RE = re.compile(
     r"(?:\bdisk\b|\bconda\b|\bvenv\b|\bpip\b|\bno space left on device\b"
     r"|\bcann(?:[-_0-9.]+)?\b|\btoolchain\b|\bptoas\b|\bcmake\b"

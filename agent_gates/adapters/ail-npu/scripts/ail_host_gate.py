@@ -1439,7 +1439,7 @@ def _run_build_route(values: dict[str, str], source_root: Path, timeout: float) 
         need_simpler_rebuild = bool(patch_obs.get("appliedNow")) or (not build_state["ok"])
         need_ptoas_install = cfg["ptoas_exe"] is None
         rebuilt_now = False
-        if not need_simpler_rebuild and not need_ptoas_install:
+        if not (need_simpler_rebuild and need_ptoas_install):
             probe_lines = list(bash_lines)
             probe_lines.append(
                 f"export AIL_GATE_STACK_SPEC={shlex.quote(_stack_spec_json(lock_data, deps_dir))}"
