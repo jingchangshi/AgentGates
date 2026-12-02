@@ -898,6 +898,106 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         )
         self.assertEqual(gate_mod._classify_device_runtime_cause(exc_busy), "external_occupancy")
 
+    def test_proc_mem_207_fallback_succeeds_for_idle_card2_and_fails_closed_if_omitted(self):
+        eng = self._make_engine()
+        fallback_smi = _write_executable(
+            self.root / "bin" / "fallback-smi",
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['info', '-m']:\n"
+            "    print('NPU ID  Slot ID  Chip ID  Chip Phy-ID  Chip Name')\n"
+            "    print('0       74       0        0            Ascend950PR')\n"
+            "    print('1       76       0        1            Ascend950PR')\n"
+            "    print('2       84       0        2            Ascend950PR')\n"
+            "elif args == ['info', '-t', 'proc-mem', '-i', '2']:\n"
+            "    print('\\tNPU ID                         : 2')\n"
+            "    print('Failed to query npu chip: 0 info.\\n')\n"
+            "    print('Failed to query \"proc-mem\" info.')\n"
+            "    raise SystemExit(207)\n"
+            "elif args[:3] == ['info', '-t', 'health']:\n"
+            "    print('Health Status : OK')\n"
+            "elif args == ['info']:\n"
+            "    if 'ASCEND_RT_VISIBLE_DEVICES' in os.environ:\n"
+            "        raise SystemExit(99)\n"
+            "    print('| NPU ID | Name | Health | Power(W) |')\n"
+            "    print('| 0 | Ascend950PR | Alarm | 313.6 |')\n"
+            "    print('| 1 | Ascend950PR | Alarm | 198.2 |')\n"
+            "    print('| 2 | Ascend950PR | OK | 200.2 |')\n"
+            "    print('| NPU ID | Process id | Process name | Process memory(MB) |')\n"
+            "    print('| 0 | 2837347 | pytest | 278 |')\n"
+            "    print('| 1 | 2498715 | python | 750 |')\n"
+            "    print('| No running processes found in NPU 2 |')\n"
+            "else:\n"
+            "    raise SystemExit(1)\n",
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(fallback_smi),
+                "ASCEND_RT_VISIBLE_DEVICES": "2",
+            },
+            clear=False,
+        ):
+            rec_ok = eng.run(
+                "ail-npu",
+                self.source,
+                ["ail-npu-device"],
+                env_file=self.env_file,
+                device_id="2",
+                require_exclusive_device=True,
+            )
+        self.assertEqual(rec_ok["status"], "PASS", rec_ok)
+
+        omitted_smi = _write_executable(
+            self.root / "bin" / "omitted-smi",
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['info', '-m']:\n"
+            "    print('NPU ID  Slot ID  Chip ID  Chip Phy-ID  Chip Name')\n"
+            "    print('2       84       0        2            Ascend950PR')\n"
+            "elif args == ['info', '-t', 'proc-mem', '-i', '2']:\n"
+            "    print('Failed to query \"proc-mem\" info.')\n"
+            "    raise SystemExit(207)\n"
+            "elif args == ['info']:\n"
+            "    print('| NPU ID | Name | Health | Power(W) |')\n"
+            "    print('| 0 | Ascend950PR | Alarm | 313.6 |')\n"
+            "    print('| NPU ID | Process id | Process name | Process memory(MB) |')\n"
+            "    print('| 0 | 2837347 | pytest | 278 |')\n",
+        )
+        with patch.dict(
+            os.environ,
+            {"AGENT_GATES_SMI_COMMAND": str(omitted_smi)},
+            clear=False,
+        ):
+            rec_omit = eng.run(
+                "ail-npu",
+                self.source,
+                ["ail-npu-device"],
+                env_file=self.env_file,
+                device_id="2",
+                require_exclusive_device=True,
+            )
+        self.assertEqual(rec_omit["status"], "BLOCKED_ENV", rec_omit)
+        gate_omit = next(g for g in rec_omit["gates"] if g["gateId"] == "ail-npu-device")
+        self.assertEqual(gate_omit["configObservation"]["category"], "DEVICE")
+        self.assertIn("did not report NPU ID 2", gate_omit["configReason"])
+        dec_omit = classify_failover_eligibility(
+            api.ExecutionStatus(
+                execution_id="f" * 32,
+                state=api.ExecutionState.FINISHED,
+                workspace="ws",
+                adapter="ail-npu",
+                gates=["ail-npu-device"],
+                run_id=rec_omit["runId"],
+                exit_reason="completed",
+                device_id="2",
+            ),
+            rec_omit,
+        )
+        self.assertTrue(dec_omit.retryable)
+
 
 if __name__ == "__main__":
     unittest.main()

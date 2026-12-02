@@ -159,6 +159,187 @@ class SmiAndDeviceWindowCase(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 3)
         self.assertIn("exited 215", str(caught.exception))
 
+    INFO_MIXED_CARD2_IDLE = (
+        "+-------------------------------------------------------------------------------------------------+\n"
+        "| npu-smi 25.7.rc1                                 Version: 25.7.rc1                              |\n"
+        "+--------+------------------+---------------+-----------------------------------------------------+\n"
+        "| NPU ID | Name             | Health        | Power(W)    Temp(C)           Hugepages-Usage(page) |\n"
+        "|        |                  | Bus-Id        | NPU Util(%) Memory-Usage(MB)  HBM-Usage(MB)         |\n"
+        "+========+==================+===============+=====================================================+\n"
+        "| 0      | Ascend950PR      | Alarm         | 313.6       72                0     / 0             |\n"
+        "|        |                  | 0000:0E:00.0  | 0           0    / 0          7584  / 131072        |\n"
+        "+========+==================+===============+=====================================================+\n"
+        "| 1      | Ascend950PR      | Alarm         | 198.2       68                0     / 0             |\n"
+        "|        |                  | 0000:55:00.0  | 0           0    / 0          6953  / 131072        |\n"
+        "+========+==================+===============+=====================================================+\n"
+        "| 2      | Ascend950PR      | OK            | 200.2       59                0     / 0             |\n"
+        "|        |                  | 0000:8B:00.0  | 0           0    / 0          5426  / 131072        |\n"
+        "+========+==================+===============+=====================================================+\n"
+        "+---------------------------+---------------+-----------------------------------------------------+\n"
+        "| NPU ID                    | Process id    | Process name             | Process memory(MB)       |\n"
+        "+===========================+===============+=====================================================+\n"
+        "| 0                         | 2837347       | pytest                   | 278                     |\n"
+        "| 0                         | 2465067       | python3                  | 523                     |\n"
+        "+===========================+===============+=====================================================+\n"
+        "| 1                         | 2498715       | python                   | 750                     |\n"
+        "+===========================+===============+=====================================================+\n"
+        "| No running processes found in NPU 2                                                             |\n"
+        "+===========================+===============+=====================================================+\n"
+    )
+    MAP_3CARDS = (
+        "\tNPU ID  Slot ID  Chip ID  Chip Phy-ID  Chip Name\n"
+        "\t0       74       0        0            Ascend950PR\n"
+        "\t1       76       0        1            Ascend950PR\n"
+        "\t2       84       0        2            Ascend950PR\n"
+    )
+
+    def test_processes_on_falls_back_to_npu_smi_info_when_proc_mem_207_and_card2_idle(self):
+        seen_calls: list[tuple[list[str], dict | None]] = []
+
+        def fake_subproc(cmd, **kwargs):
+            args = cmd[1:]
+            seen_calls.append((args, kwargs.get("env")))
+            if args == ["info", "-m"]:
+                return subprocess.CompletedProcess(cmd, 0, self.MAP_3CARDS, "")
+            if args == ["info", "-t", "proc-mem", "-i", "2"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    207,
+                    '\tNPU ID                         : 2\nFailed to query npu chip: 0 info.\n\nFailed to query "proc-mem" info.\n',
+                    "",
+                )
+            if args == ["info"]:
+                return subprocess.CompletedProcess(cmd, 0, self.INFO_MIXED_CARD2_IDLE, "")
+            raise AssertionError(f"unexpected smi args: {args}")
+
+        with patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "2"}, clear=False), \
+                patch.object(adapter_runtime.shutil, "which", return_value="/usr/local/sbin/npu-smi"), \
+                patch.object(adapter_runtime.subprocess, "run", side_effect=fake_subproc):
+            procs, npu_id = adapter_runtime.processes_on(2)
+
+        self.assertEqual(npu_id, 2)
+        self.assertEqual(procs, [])
+        self.assertEqual([args for args, _ in seen_calls], [
+            ["info", "-m"],
+            ["info", "-t", "proc-mem", "-i", "2"],
+            ["info"],
+        ])
+        info_env = seen_calls[2][1]
+        self.assertIsNotNone(info_env)
+        self.assertNotIn("ASCEND_RT_VISIBLE_DEVICES", info_env)
+
+    def test_processes_on_fallback_extracts_only_target_npu_rows(self):
+        info_busy = self.INFO_MIXED_CARD2_IDLE.replace(
+            "| No running processes found in NPU 2                                                             |",
+            "| 2                         | 55555       | python3                  | 1024                    |\n"
+            "| 2                         | 55556       |                          | 512                     |",
+        )
+
+        def fake_smi(args, **_kwargs):
+            if args == ["info", "-m"]:
+                return self.MAP_3CARDS
+            if args == ["info", "-t", "proc-mem", "-i", "2"]:
+                raise adapter_runtime.BlockedEnv(
+                    'npu-smi info -t proc-mem -i 2 exited 207: Failed to query "proc-mem" info.'
+                )
+            if args == ["info"]:
+                return info_busy
+            raise AssertionError(f"unexpected smi args: {args}")
+
+        with patch.object(adapter_runtime, "_run_smi", side_effect=fake_smi):
+            procs, npu_id = adapter_runtime.processes_on(2)
+
+        self.assertEqual(npu_id, 2)
+        self.assertEqual(
+            procs,
+            [
+                {"pid": "55555", "name": "python3", "memoryMb": "1024"},
+                {"pid": "55556", "name": "<unknown>", "memoryMb": "512"},
+            ],
+        )
+
+    def test_processes_on_fallback_fails_closed_on_missing_npu_or_non_unsupported_error(self):
+        # 1. Generic proc-mem failure (exit 1) must NOT fall back to `npu-smi info`.
+        calls_generic: list[list[str]] = []
+
+        def fake_generic(args, **_kwargs):
+            calls_generic.append(args)
+            if args == ["info", "-m"]:
+                return self.MAP_3CARDS
+            raise adapter_runtime.BlockedEnv("npu-smi info -t proc-mem -i 2 exited 1: smi failure")
+
+        with patch.object(adapter_runtime, "_run_smi", side_effect=fake_generic):
+            with self.assertRaises(adapter_runtime.BlockedEnv):
+                adapter_runtime.processes_on(2)
+        self.assertEqual(calls_generic, [["info", "-m"], ["info", "-t", "proc-mem", "-i", "2"]])
+
+        # 2. Fallback `npu-smi info` fails -> BlockedEnv
+        def fake_info_fail(args, **_kwargs):
+            if args == ["info", "-m"]:
+                return self.MAP_3CARDS
+            if args == ["info", "-t", "proc-mem", "-i", "2"]:
+                raise adapter_runtime.BlockedEnv(
+                    'npu-smi info -t proc-mem -i 2 exited 207: Failed to query "proc-mem" info.'
+                )
+            raise adapter_runtime.BlockedEnv("npu-smi info exited 1: driver down")
+
+        with patch.object(adapter_runtime, "_run_smi", side_effect=fake_info_fail):
+            with self.assertRaises(adapter_runtime.BlockedEnv) as caught_fail:
+                adapter_runtime.processes_on(2)
+        self.assertIn("driver down", str(caught_fail.exception))
+
+        # 3. Fallback `npu-smi info` omits NPU 2 -> BlockedEnv
+        omitted_info = (
+            "| NPU ID | Name | Health | Power(W) |\n"
+            "| 0 | Ascend950PR | Alarm | 313.6 |\n"
+            "| 1 | Ascend950PR | Alarm | 198.2 |\n"
+            "| NPU ID | Process id | Process name | Process memory(MB) |\n"
+            "| 0 | 2837347 | pytest | 278 |\n"
+            "| 1 | 2498715 | python | 750 |\n"
+        )
+        with patch.object(
+            adapter_runtime,
+            "_run_smi",
+            side_effect=lambda args, **kw: (
+                self.MAP_3CARDS
+                if args == ["info", "-m"]
+                else (
+                    (_ for _ in ()).throw(
+                        adapter_runtime.BlockedEnv('npu-smi info -t proc-mem -i 2 exited 207: Failed to query "proc-mem" info.')
+                    )
+                    if args == ["info", "-t", "proc-mem", "-i", "2"]
+                    else omitted_info
+                )
+            ),
+        ):
+            with self.assertRaises(adapter_runtime.BlockedEnv) as caught_omit:
+                adapter_runtime.processes_on(2)
+        self.assertIn("did not report NPU ID 2", str(caught_omit.exception))
+
+        # 4. Fallback `npu-smi info` has no process table -> BlockedEnv
+        no_table_info = (
+            "| NPU ID | Name | Health | Power(W) |\n"
+            "| 2 | Ascend950PR | OK | 200.2 |\n"
+        )
+        with patch.object(
+            adapter_runtime,
+            "_run_smi",
+            side_effect=lambda args, **kw: (
+                self.MAP_3CARDS
+                if args == ["info", "-m"]
+                else (
+                    (_ for _ in ()).throw(
+                        adapter_runtime.BlockedEnv('npu-smi info -t proc-mem -i 2 exited 207: Failed to query "proc-mem" info.')
+                    )
+                    if args == ["info", "-t", "proc-mem", "-i", "2"]
+                    else no_table_info
+                )
+            ),
+        ):
+            with self.assertRaises(adapter_runtime.BlockedEnv) as caught_notbl:
+                adapter_runtime.processes_on(2)
+        self.assertIn("no process table", str(caught_notbl.exception))
+
 
 class RunHostBashCase(unittest.TestCase):
     def test_set_plus_u_cann_and_temp_isolation(self):

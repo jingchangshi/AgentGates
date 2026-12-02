@@ -24,6 +24,11 @@ _ASSIGNMENT = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _PROC_MEM_LINE = re.compile(
     r"Process id\s*:\s*(\d+)\s+Process name\s*:\s*(.*?)\s+Process memory\(MB\)\s*:\s*(\d+)"
 )
+_INFO_SUMMARY_MULTI = re.compile(r"^(\d+)\s+\S+$")
+_INFO_PROC_NPU = re.compile(r"^(\d+)(?:\s+\d+)?$")
+_INFO_NO_PROC_FOR_NPU = re.compile(
+    r"\bno running processes found in npu\s+(\d+)\b", re.IGNORECASE
+)
 
 
 class BlockedEnv(RuntimeError):
@@ -135,14 +140,18 @@ def _run_smi(args: list[str], *, smi_cmd: str | None = None, timeout: float = 15
     if resolved is None:
         raise BlockedEnv(f"Ascend SMI tool not found on host: {cmd}")
     for attempt in range(len(SMI_RETRY_BACKOFF_SECONDS) + 1):
+        run_kwargs: dict = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+            "check": False,
+        }
+        if args == ["info"] and "ASCEND_RT_VISIBLE_DEVICES" in os.environ:
+            run_kwargs["env"] = {
+                k: v for k, v in os.environ.items() if k != "ASCEND_RT_VISIBLE_DEVICES"
+            }
         try:
-            completed = subprocess.run(
-                [resolved, *args],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
+            completed = subprocess.run([resolved, *args], **run_kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             raise BlockedEnv(f"{cmd} {' '.join(args)} failed: {exc}") from exc
         if completed.returncode == 0:
@@ -182,10 +191,127 @@ def npu_id_of_physical(device: int, *, smi_cmd: str | None = None) -> int:
     return unique[0]
 
 
+def is_proc_mem_unsupported(
+    returncode: int | None,
+    stdout: str = "",
+    stderr: str = "",
+) -> bool:
+    """Return True when ``npu-smi info -t proc-mem`` fails due to an unsupported query."""
+    if returncode is None or returncode == 0 or returncode in SMI_TRANSIENT_RETRY_CODES:
+        return False
+    if returncode == 207:
+        return True
+    text = f"{stdout}\n{stderr}".lower()
+    if "does not support" in text or "not supported" in text:
+        return True
+    return "proc-mem" in text and (
+        "failed to query" in text or "unsupported" in text or "not support" in text
+    )
+
+
+def _is_proc_mem_unsupported_error(message: str) -> bool:
+    low = message.lower()
+    if re.search(r"\bexited\s+207\b", low):
+        return True
+    if "does not support" in low or "not supported" in low:
+        return True
+    return "proc-mem" in low and (
+        "failed to query" in low or "unsupported" in low or "not support" in low
+    )
+
+
+def parse_processes_from_info(output: str, npu_id: int) -> list[dict[str, str]]:
+    """Parse per-NPU process rows strictly for ``npu_id`` from ``npu-smi info`` output."""
+    summary_npu_ids: set[int] = set()
+    in_process_table = False
+    process_table_seen = False
+    npu_seen_in_proc_table = False
+    idle_for_npu = False
+    processes: list[dict[str, str]] = []
+
+    for raw_line in output.splitlines():
+        if "|" not in raw_line:
+            continue
+        cells = [cell.strip() for cell in raw_line.split("|")]
+
+        if not in_process_table:
+            if "Process id" in raw_line:
+                in_process_table = True
+                process_table_seen = True
+                continue
+            no_proc_match = _INFO_NO_PROC_FOR_NPU.search(raw_line)
+            if no_proc_match:
+                process_table_seen = True
+                if int(no_proc_match.group(1)) == npu_id:
+                    idle_for_npu = True
+                    npu_seen_in_proc_table = True
+                continue
+            if len(cells) >= 4 and cells[1].isdigit() and cells[2] and not cells[2].isdigit():
+                summary_npu_ids.add(int(cells[1]))
+            elif len(cells) >= 3:
+                multi = _INFO_SUMMARY_MULTI.fullmatch(cells[1])
+                if multi and cells[2]:
+                    summary_npu_ids.add(int(multi.group(1)))
+            continue
+
+        if "Process id" in raw_line:
+            continue
+        no_proc_match = _INFO_NO_PROC_FOR_NPU.search(raw_line)
+        if no_proc_match:
+            if int(no_proc_match.group(1)) == npu_id:
+                idle_for_npu = True
+                npu_seen_in_proc_table = True
+            continue
+
+        if len(cells) < 2:
+            continue
+        npu_match = _INFO_PROC_NPU.fullmatch(cells[1])
+        if not npu_match:
+            continue
+        row_npu = int(npu_match.group(1))
+        if row_npu != npu_id:
+            continue
+        npu_seen_in_proc_table = True
+        if len(cells) < 5 or not cells[2].isdigit() or not cells[4].isdigit():
+            raise BlockedEnv(
+                f"cannot determine NPU occupancy on NPU ID {npu_id}: "
+                f"unparseable process row in `npu-smi info`: {raw_line.strip()[:160]}"
+            )
+        processes.append(
+            {
+                "pid": cells[2],
+                "name": cells[3] or "<unknown>",
+                "memoryMb": cells[4],
+            }
+        )
+
+    if not process_table_seen:
+        raise BlockedEnv(
+            f"cannot determine NPU occupancy on NPU ID {npu_id}: "
+            "`npu-smi info` output had no process table"
+        )
+    if npu_id not in summary_npu_ids and not npu_seen_in_proc_table:
+        raise BlockedEnv(
+            f"cannot determine NPU occupancy: `npu-smi info` output did not report NPU ID {npu_id}"
+        )
+    if idle_for_npu and processes:
+        raise BlockedEnv(
+            f"cannot determine NPU occupancy on NPU ID {npu_id}: "
+            "conflicting idle and active process rows in `npu-smi info`"
+        )
+    return processes
+
+
 def processes_on(device: int, *, smi_cmd: str | None = None) -> tuple[list[dict[str, str]], int]:
     """Return active device compute processes (handling blank process names cleanly)."""
     npu_id = npu_id_of_physical(device, smi_cmd=smi_cmd)
-    output = _run_smi(["info", "-t", "proc-mem", "-i", str(npu_id)], smi_cmd=smi_cmd)
+    try:
+        output = _run_smi(["info", "-t", "proc-mem", "-i", str(npu_id)], smi_cmd=smi_cmd)
+    except BlockedEnv as exc:
+        if not _is_proc_mem_unsupported_error(str(exc)):
+            raise
+        info_output = _run_smi(["info"], smi_cmd=smi_cmd)
+        return parse_processes_from_info(info_output, npu_id), npu_id
     if not re.search(rf"^\s*NPU ID\s*:\s*{npu_id}\s*$", output, re.MULTILINE):
         raise BlockedEnv(
             f"cannot determine NPU occupancy: proc-mem output did not report NPU ID {npu_id}"

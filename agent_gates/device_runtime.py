@@ -560,14 +560,18 @@ def bounded_host_command(argv: list[str], timeout: float, *, time_mod=None) -> d
     """
     clock = time_mod or time
     started = clock.monotonic()
+    popen_kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,
+    }
+    if len(argv) >= 2 and argv[1:] == ["info"] and "ASCEND_RT_VISIBLE_DEVICES" in os.environ:
+        popen_kwargs["env"] = {
+            k: v for k, v in os.environ.items() if k != "ASCEND_RT_VISIBLE_DEVICES"
+        }
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        proc = subprocess.Popen(argv, **popen_kwargs)
     except (OSError, ValueError) as exc:
         return {
             "argv": list(argv),
@@ -857,6 +861,7 @@ def probe_device_processes(
         "wchan": result["wchan"],
         "returncode": result["returncode"],
         "processTableSeen": False,
+        "source": "proc-mem",
     }
     if result["error"] is not None or result["timedOut"] or result["unreaped"]:
         return {
@@ -865,30 +870,77 @@ def probe_device_processes(
             "error": result["error"] or "occupancy probe did not complete",
             "stderrTail": (result["stderr"] or "")[-500:],
         }
-    if result["returncode"] != 0:
+    if result["returncode"] == 0:
+        if _PROC_MEM_NPU.search(result["stdout"]) is None:
+            return {
+                **base,
+                "ok": False,
+                "error": f"proc-mem output did not report NPU ID {npu_id}",
+            }
+        seen = "Process id" in result["stdout"] or "No process" in result["stdout"]
+        processes = [
+            {"pid": match.group(1), "name": match.group(2), "memoryMb": match.group(3)}
+            for match in _PROC_MEM_LINE.finditer(result["stdout"])
+        ]
+        return {
+            **base,
+            "ok": seen,
+            "processTableSeen": seen,
+            "processes": processes,
+            "error": None if seen else "proc-mem output had no process table",
+        }
+
+    if not adapter_runtime.is_proc_mem_unsupported(
+        result["returncode"], result["stdout"], result["stderr"]
+    ):
         return {
             **base,
             "ok": False,
             "error": f"occupancy probe exited {result['returncode']}",
             "stderrTail": (result["stderr"] or result["stdout"] or "")[-500:],
         }
-    if _PROC_MEM_NPU.search(result["stdout"]) is None:
-        return {
-            **base,
-            "ok": False,
-            "error": f"proc-mem output did not report NPU ID {npu_id}",
-        }
-    seen = "Process id" in result["stdout"] or "No process" in result["stdout"]
-    processes = [
-        {"pid": match.group(1), "name": match.group(2), "memoryMb": match.group(3)}
-        for match in _PROC_MEM_LINE.finditer(result["stdout"])
-    ]
-    return {
+
+    fallback = runner([smi, "info"], timeout)
+    fallback_base = {
         **base,
-        "ok": seen,
-        "processTableSeen": seen,
+        "command": f"{smi} info",
+        "probePid": fallback["pid"],
+        "source": "info-table",
+        "seconds": round(result["seconds"] + fallback["seconds"], 3),
+        "timedOut": fallback["timedOut"],
+        "unreaped": fallback["unreaped"],
+        "wchan": fallback["wchan"],
+        "returncode": fallback["returncode"],
+        "processTableSeen": False,
+    }
+    if fallback["error"] is not None or fallback["timedOut"] or fallback["unreaped"]:
+        return {
+            **fallback_base,
+            "ok": False,
+            "error": fallback["error"] or "occupancy probe did not complete",
+            "stderrTail": (fallback["stderr"] or "")[-500:],
+        }
+    if fallback["returncode"] != 0:
+        return {
+            **fallback_base,
+            "ok": False,
+            "error": f"occupancy probe exited {fallback['returncode']}",
+            "stderrTail": (fallback["stderr"] or fallback["stdout"] or "")[-500:],
+        }
+    try:
+        processes = adapter_runtime.parse_processes_from_info(fallback["stdout"], npu_id)
+    except adapter_runtime.BlockedEnv as exc:
+        return {
+            **fallback_base,
+            "ok": False,
+            "error": str(exc),
+        }
+    return {
+        **fallback_base,
+        "ok": True,
+        "processTableSeen": True,
         "processes": processes,
-        "error": None if seen else "proc-mem output had no process table",
+        "error": None,
     }
 
 

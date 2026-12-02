@@ -1147,6 +1147,119 @@ class RuntimeHealthCase(unittest.TestCase):
             list(GATE.adapter_runtime.SMI_RETRY_BACKOFF_SECONDS),
         )
 
+    def test_probe_device_processes_falls_back_to_npu_smi_info_on_207(self):
+        info_idle_2 = (
+            "| NPU ID | Name | Health | Power(W) |\n"
+            "| 0 | Ascend950PR | Alarm | 313.6 |\n"
+            "| 1 | Ascend950PR | Alarm | 198.2 |\n"
+            "| 2 | Ascend950PR | OK | 200.2 |\n"
+            "| NPU ID | Process id | Process name | Process memory(MB) |\n"
+            "| 0 | 2837347 | pytest | 278 |\n"
+            "| 1 | 2498715 | python | 750 |\n"
+            "| No running processes found in NPU 2 |\n"
+        )
+        info_busy_2 = info_idle_2.replace(
+            "| No running processes found in NPU 2 |",
+            "| 2 | 77777 | python3 | 1024 |",
+        )
+        info_omitted_2 = (
+            "| NPU ID | Name | Health | Power(W) |\n"
+            "| 0 | Ascend950PR | Alarm | 313.6 |\n"
+            "| NPU ID | Process id | Process name | Process memory(MB) |\n"
+            "| 0 | 2837347 | pytest | 278 |\n"
+        )
+
+        def _make_cmd(proc_rc, proc_out, info_rc=0, info_out=""):
+            calls = []
+
+            def fake_cmd(argv, _timeout):
+                calls.append(argv)
+                if argv[1:] == ["info", "-t", "proc-mem", "-i", "2"]:
+                    return {
+                        "argv": argv,
+                        "pid": 201,
+                        "returncode": proc_rc,
+                        "stdout": proc_out,
+                        "stderr": "",
+                        "seconds": 0.01,
+                        "timedOut": False,
+                        "unreaped": False,
+                        "wchan": None,
+                        "error": None,
+                    }
+                if argv[1:] == ["info"]:
+                    return {
+                        "argv": argv,
+                        "pid": 202,
+                        "returncode": info_rc,
+                        "stdout": info_out,
+                        "stderr": "" if info_rc == 0 else "info failed",
+                        "seconds": 0.01,
+                        "timedOut": False,
+                        "unreaped": False,
+                        "wchan": None,
+                        "error": None,
+                    }
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            return calls, fake_cmd
+
+        # 1. Idle Card 2 while Card 0/1 busy
+        calls, fake_idle = _make_cmd(207, 'Failed to query "proc-mem" info.', 0, info_idle_2)
+        with patch.object(GATE, "_bounded_host_command", side_effect=fake_idle):
+            res_idle = GATE._probe_device_processes(2, 5.0)
+        self.assertTrue(res_idle["ok"], res_idle)
+        self.assertTrue(res_idle["processTableSeen"])
+        self.assertEqual(res_idle["source"], "info-table")
+        self.assertEqual(res_idle["processes"], [])
+        self.assertEqual(len(calls), 2)
+
+        # 2. Busy Card 2 extracts only Card 2 PIDs
+        _, fake_busy = _make_cmd(207, 'Failed to query "proc-mem" info.', 0, info_busy_2)
+        with patch.object(GATE, "_bounded_host_command", side_effect=fake_busy):
+            res_busy = GATE._probe_device_processes(2, 5.0)
+        self.assertTrue(res_busy["ok"], res_busy)
+        self.assertEqual(
+            res_busy["processes"],
+            [{"pid": "77777", "name": "python3", "memoryMb": "1024"}],
+        )
+
+        # 3. Fallback omits NPU 2 -> fail closed
+        _, fake_omit = _make_cmd(207, 'Failed to query "proc-mem" info.', 0, info_omitted_2)
+        with patch.object(GATE, "_bounded_host_command", side_effect=fake_omit):
+            res_omit = GATE._probe_device_processes(2, 5.0)
+        self.assertFalse(res_omit["ok"])
+        self.assertFalse(res_omit["processTableSeen"])
+        self.assertIn("did not report NPU ID 2", res_omit["error"])
+
+        # 4. Fallback command exits non-zero -> fail closed
+        _, fake_err = _make_cmd(207, 'Failed to query "proc-mem" info.', 1, "")
+        with patch.object(GATE, "_bounded_host_command", side_effect=fake_err):
+            res_err = GATE._probe_device_processes(2, 5.0)
+        self.assertFalse(res_err["ok"])
+        self.assertIn("exited 1", res_err["error"])
+
+        # 5. Generic non-unsupported proc-mem failure (exit 1) does NOT fall back
+        calls_generic, fake_gen = _make_cmd(1, "smi failure", 0, info_idle_2)
+        with patch.object(GATE, "_bounded_host_command", side_effect=fake_gen):
+            res_gen = GATE._probe_device_processes(2, 5.0)
+        self.assertFalse(res_gen["ok"])
+        self.assertEqual(len(calls_generic), 1)
+
+    def test_bounded_host_command_strips_visible_devices_for_npu_smi_info(self):
+        probe_script = self.root / "fake_smi.py"
+        probe_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "print(os.environ.get('ASCEND_RT_VISIBLE_DEVICES', '<unset>'))\n",
+            encoding="utf-8",
+        )
+        probe_script.chmod(0o755)
+        with patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "2"}, clear=False):
+            res = GATE._bounded_host_command([str(probe_script), "info"], 5.0)
+        self.assertEqual(res["returncode"], 0, res)
+        self.assertEqual(res["stdout"].strip(), "<unset>")
+
     def test_fast_post_run_pre_release_intrusion_check_aborts_under_2s(self):
         self.external = subprocess.Popen(
             ["/bin/sleep", "30"],
