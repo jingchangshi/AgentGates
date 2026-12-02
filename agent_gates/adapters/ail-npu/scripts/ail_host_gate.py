@@ -1342,6 +1342,7 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
             "pytest",
             "tests/unit",
             "tests/foundation",
+            "tests/p1",
             "-m",
             "not npu and not e2e",
             "-q",
