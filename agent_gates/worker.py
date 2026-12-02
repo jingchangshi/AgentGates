@@ -24,8 +24,9 @@ from .dynamic_target import TargetRequestError
 from .engine import Engine
 from .evidence import EvidenceStore
 from .execution_store import EXECUTION_ID, ExecutionStore
-from .locking import LockBusy
+from .locking import DEVICE_LOCK_ROOT_ENV, LockBusy
 from .registry import Registry
+from .source_identity import resolve_workspace_source
 
 
 class WorkerError(RuntimeError):
@@ -90,13 +91,31 @@ def run_execution(execution_id: str, *, store: ExecutionStore, config, engine=No
     gates = list(request["gates"])
 
     workspace_entry = config.workspace(workspace)
-    source = workspace_entry.source_root
+    requested_source = request.get("source_root")
+    try:
+        source = resolve_workspace_source(workspace_entry.source_root, requested_source)
+    except (OSError, ValueError) as exc:
+        store.transition(execution_id, api.ExecutionState.INTERRUPTED,
+                         event="request_identity_changed",
+                         **{"exitReason": "REQUEST_IDENTITY_CHANGED: invalid source worktree: " + str(exc)[:400],
+                            "finishedAt": time.time()})
+        return store.read_status(execution_id)
     adapter_entry = config.adapter(adapter)
     device_id = request.get("device_id")
 
     registry = Registry(os.environ.get("AGENT_GATES_ADAPTERS_ROOT") or None)
     evidence = EvidenceStore(config.evidence_root)
-    engine = engine or Engine(registry=registry, store=evidence, lock_root=config.lock_root)
+    configured_dev_lock = (
+        None
+        if (os.environ.get(DEVICE_LOCK_ROOT_ENV) or "").strip()
+        else config.devices.device_lock_root
+    )
+    engine = engine or Engine(
+        registry=registry,
+        store=evidence,
+        lock_root=config.lock_root,
+        device_lock_root=configured_dev_lock,
+    )
 
     store.transition(execution_id, api.ExecutionState.RUNNING, event="running")
 
@@ -104,6 +123,10 @@ def run_execution(execution_id: str, *, store: ExecutionStore, config, engine=No
     prev_smi = os.environ.get("AGENT_GATES_SMI_COMMAND")
     if config.devices.smi_command:
         os.environ["AGENT_GATES_SMI_COMMAND"] = config.devices.smi_command
+    had_dev_lock_env = DEVICE_LOCK_ROOT_ENV in os.environ
+    prev_dev_lock_env = os.environ.get(DEVICE_LOCK_ROOT_ENV)
+    if configured_dev_lock is not None:
+        os.environ[DEVICE_LOCK_ROOT_ENV] = str(configured_dev_lock)
     # The submission froze the candidate bytes and the source tree this request
     # was admitted against. Pass them on so the Engine can refuse a queued
     # request whose files changed while it waited, instead of executing bytes
@@ -156,6 +179,10 @@ def run_execution(execution_id: str, *, store: ExecutionStore, config, engine=No
             os.environ["AGENT_GATES_SMI_COMMAND"] = prev_smi
         else:
             os.environ.pop("AGENT_GATES_SMI_COMMAND", None)
+        if had_dev_lock_env:
+            os.environ[DEVICE_LOCK_ROOT_ENV] = prev_dev_lock_env
+        else:
+            os.environ.pop(DEVICE_LOCK_ROOT_ENV, None)
 
     # A cancel that arrived while the gate ran makes this execution CANCELLED.
     # The Engine still publishes a receipt (the interrupted gate is FAIL), but

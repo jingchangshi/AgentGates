@@ -65,10 +65,18 @@ class DeviceRuntimeError(RuntimeError):
         *,
         category: str = "environment",
         occupancy: str | None = None,
+        completed=None,
+        completed_returncode: int | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
         self.occupancy = occupancy
+        self.completed = completed
+        self.completed_returncode = (
+            completed_returncode
+            if completed_returncode is not None
+            else getattr(completed, "returncode", None)
+        )
 
 
 def utc_timestamp() -> str:
@@ -1757,11 +1765,14 @@ def run_host_bash_monitored(
                 message += _quarantine_note(cleanup)
                 if tail.strip():
                     message += f"; last stderr: {tail.strip()}"
-                raise error_cls(
+                err = error_cls(
                     message,
                     category=category,
                     occupancy=abort.get("occupancy"),
                 )
+                err.completed = completed
+                err.completed_returncode = getattr(completed, "returncode", None)
+                raise err
     except KeyboardInterrupt:
         _cleanup(True, "interrupted by KeyboardInterrupt")
         thread.join(timeout=max(0.0, float(worker_join_seconds)))
@@ -1789,13 +1800,16 @@ def run_host_bash_monitored(
             abort = monitor.abort
             cleanup = _cleanup(True, f"post-run intrusion fence ({abort.get('kind')})")
             monitor_sink.update(monitor.snapshot())
-            raise error_cls(
+            err = error_cls(
                 f"runtime health abort ({abort.get('kind')}) before window release on device "
                 f"{device} (npu {monitor.npu_id}): {abort.get('reason')}"
                 + _quarantine_note(cleanup),
                 category="occupancy",
                 occupancy=abort.get("occupancy"),
             )
+            err.completed = completed
+            err.completed_returncode = getattr(completed, "returncode", None)
+            raise err
     cleanup = _cleanup(
         False, f"host command finished (exit {completed.returncode})"
     )
@@ -1803,13 +1817,16 @@ def run_host_bash_monitored(
     if cleanup.get("surviving"):
         monitor.finish("cleanup_incomplete")
         monitor_sink.update(monitor.snapshot())
-        raise error_cls(
+        err = error_cls(
             "host command finished but this run's processes could not be "
             f"terminated before releasing the device window: {cleanup.get('surviving')}"
             + _quarantine_note(cleanup),
             category="infra",
             occupancy="quarantined" if (cleanup.get("quarantine") or {}).get("written") else None,
         )
+        err.completed = completed
+        err.completed_returncode = getattr(completed, "returncode", None)
+        raise err
     monitor.finish("completed")
     monitor_sink.update(monitor.snapshot())
     return completed

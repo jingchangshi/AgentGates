@@ -28,7 +28,7 @@ from .evidence import EvidenceStore
 from .execution_store import AdmissionLock, EXECUTION_ID, ExecutionStore, new_execution_id
 from .manifest import ManifestError
 from .registry import Registry
-from .source_identity import snapshot
+from .source_identity import resolve_workspace_source, snapshot
 
 # A wait is always bounded. The MCP wait tool must never hold a single call
 # open until a compiler finishes; callers poll instead.
@@ -87,14 +87,25 @@ class ExecutionManager:
 
     # ── validation ──────────────────────────────────────────────────────────
 
+    def _resolve_source(self, workspace, requested_source: str | None = None) -> Path:
+        try:
+            return resolve_workspace_source(workspace.source_root, requested_source)
+        except (OSError, ValueError) as exc:
+            raise api.APIError(
+                api.ErrorCode.INVALID_REQUEST,
+                str(exc),
+                field="source",
+            ) from None
+
     def _resolve(self, workspace_id: str, adapter_id: str, gates: list,
-                 target=None, candidate=None):
+                 target=None, candidate=None, source=None):
         """Validate a request against the registry, refusing with stable codes."""
         try:
             workspace = self.config.workspace(workspace_id)
         except ConfigError as exc:
             raise api.APIError(api.ErrorCode.UNKNOWN_WORKSPACE, str(exc),
                                field=exc.field) from None
+        effective_source = self._resolve_source(workspace, source)
         try:
             manifest = self.registry.get(adapter_id)
         except (ManifestError, OSError, ValueError) as exc:
@@ -128,7 +139,7 @@ class ExecutionManager:
         ordered = manifest.order(gates)
         for gate_id in ordered:
             recipe = manifest.resolve_recipe(
-                manifest.gates[gate_id]["recipeId"], workspace.source_root
+                manifest.gates[gate_id]["recipeId"], effective_source
             )
             if is_quarantined_recipe(manifest.id, recipe.id, recipe.argv):
                 raise api.APIError(
@@ -141,7 +152,7 @@ class ExecutionManager:
         # returned binding carries the candidate bytes, not just its path.
         try:
             binding = dynamic_target.resolve_request(
-                manifest, ordered, workspace.source_root,
+                manifest, ordered, effective_source,
                 target=target, candidate=candidate)
         except dynamic_target.TargetRequestError as exc:
             raise api.APIError(api.ErrorCode.INVALID_REQUEST, str(exc)) from None
@@ -276,7 +287,8 @@ class ExecutionManager:
         self.store.initialize()
         workspace, manifest, ordered, binding = self._resolve(
             request.workspace, request.adapter, list(request.gates),
-            request.target, request.candidate)
+            request.target, request.candidate, source=request.source)
+        effective_source = self._resolve_source(workspace, request.source)
         resolved_device = self._device_for(
             request.workspace, request.adapter, request.device_id
         )
@@ -287,7 +299,7 @@ class ExecutionManager:
         # device run without refusing a genuinely device-less one.
         device_required = resolved_device is not None and any(
             manifest.resolve_recipe(manifest.gates[gate_id]["recipeId"],
-                                    workspace.source_root).uses_device
+                                    effective_source).uses_device
             for gate_id in ordered)
         # A host-only profile binds no card: the Engine takes no lease and
         # publishes no authorizedDeviceId, so submit must not claim hardware the
@@ -299,11 +311,20 @@ class ExecutionManager:
         # executed. Storing only paths would bind the request to whatever bytes
         # happen to be on disk when a busy worker gets to it.
         try:
-            source_identity = snapshot(workspace.source_root)
+            source_identity = snapshot(effective_source)
         except (OSError, ValueError) as exc:
             raise api.APIError(
                 api.ErrorCode.INVALID_REQUEST,
                 "workspace source cannot be snapshotted: " + str(exc)) from None
+        if (
+            request.expected_source_identity is not None
+            and source_identity != request.expected_source_identity
+        ):
+            raise api.APIError(
+                api.ErrorCode.RECEIPT_STALE,
+                "SOURCE_IDENTITY_CHANGED: source identity changed before submission",
+                field="expected_source_identity",
+            )
 
         # Idempotency (D1): the same request id must not create a second real
         # execution, and a different request under the same id is a conflict.
@@ -319,6 +340,8 @@ class ExecutionManager:
                             and list(bound.get("requested_gates") or []) == list(request.gates)
                             and bound.get("target") == request.target
                             and bound.get("candidate") == request.candidate
+                            and os.path.realpath(str(bound.get("source_root") or ""))
+                            == os.path.realpath(str(effective_source))
                             # The resolved card is part of the request identity,
                             # not the raw spelling: replaying the same request id
                             # on a different card is a different execution, while
@@ -375,7 +398,7 @@ class ExecutionManager:
                 # against. The worker re-verifies both before it runs a gate.
                 "dynamic_target": binding,
                 "source_identity": source_identity,
-                "source_root": str(workspace.source_root),
+                "source_root": str(effective_source),
                 "adapter_manifest_sha256": manifest.manifest_hash,
                 "config_digest": self.config.config_digest,
                 "submitted_at": time.time(),
@@ -537,7 +560,7 @@ class ExecutionManager:
             if _terminal(current.get("state")):
                 break
             unit_state = self.systemd.properties(execution_id, "ActiveState").get("ActiveState")
-            if unit_state not in {"active", "activating"}:
+            if unit_state not in {"active", "activating", "deactivating"}:
                 break
             time.sleep(0.25)
         final = self.store.read_status(execution_id) or {}

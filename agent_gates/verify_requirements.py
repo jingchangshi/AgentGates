@@ -23,7 +23,7 @@ from . import dynamic_target
 from .evidence import EvidenceStore
 from .manifest import ManifestError
 from .registry import Registry
-from .source_identity import source_root, snapshot
+from .source_identity import resolve_workspace_source, snapshot
 
 PASS = api.GateStatus.PASS
 
@@ -97,8 +97,10 @@ def verify_requirements(requirement: api.VerificationRequirement, *, config,
     except Exception as exc:  # ConfigError
         return refuse([f"UNKNOWN_WORKSPACE: {exc}"], api.GateStatus.INVALID_EVIDENCE)
     try:
-        current_root = source_root(workspace.source_root)
+        current_root = resolve_workspace_source(workspace.source_root, requirement.source)
     except (OSError, ValueError) as exc:
+        if requirement.source is not None:
+            return refuse([f"INVALID_SOURCE_WORKTREE: {exc}"], api.GateStatus.INVALID_EVIDENCE)
         return refuse([f"WORKSPACE_SOURCE_UNREADABLE: {exc}"], api.GateStatus.BLOCKED_ENV)
     if adapter_id not in workspace.adapters:
         # (4) the adapter must be one this workspace is allowed to use.

@@ -10,10 +10,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
+import signal
+import threading
 import time
 
 from . import api_types as api
+from .config import ConfigError
+from .docker_quarantine import QUARANTINED_GATES
 from .execution import ExecutionManager, _terminal
+from .manifest import ManifestError
+from .source_identity import snapshot
 from .verify_requirements import verify_requirements
 
 CONFIRMED_DEVICE_INFRA_CAUSES = frozenset({
@@ -29,11 +36,24 @@ CONFIRMED_DEVICE_INFRA_CAUSES = frozenset({
     "device_resource_rejected",
 })
 
+_RETRYABLE_TIMEOUT_CAUSES = frozenset({
+    "active_probe_timeout",
+})
+
 _NON_RETRYABLE_PROBE_CLASSIFICATIONS = frozenset({
     "device_probe_unattributed",
     "device_probe_timeout",
     "device_probe_failed",
     "device_probe_empty_output",
+    "probe_env_error",
+    "non_device_host_tool_missing",
+})
+
+_SHARED_ENV_CLASSIFICATIONS = frozenset({
+    "probe_unavailable",
+    "active_probe_timeout",
+    "probe_env_error",
+    "shared_software_env_error",
 })
 
 _DEVICE_RESOURCE_HINTS = (
@@ -48,7 +68,32 @@ _DEVICE_RESOURCE_HINTS = (
     "driver",
 )
 
-_NON_DEVICE_ONLY_HINTS = ("disk", "conda", "venv", "pip", "no space left on device")
+_NON_DEVICE_ONLY_HINTS = (
+    "disk",
+    "conda",
+    "venv",
+    "pip",
+    "no space left on device",
+    "cann",
+    "toolchain",
+    "ptoas",
+    "cmake",
+    "torch_npu",
+    "python",
+    "modulenotfound",
+    "importerror",
+    "version mismatch",
+    "probe_env_error",
+)
+
+_DEVICE_RESOURCE_BUSY_RE = re.compile(r"\bresource busy:\s*npu:[0-9]+\b")
+_NON_DEVICE_HINT_RE = re.compile(
+    r"(?:\bdisk\b|\bconda\b|\bvenv\b|\bpip\b|\bno space left on device\b"
+    r"|\bcann(?:[-_0-9.]+)?\b|\btoolchain\b|\bptoas\b|\bcmake\b"
+    r"|\btorch_npu\b|\bpython[0-9.]*\b|\bmodulenotfound(?:error)?\b"
+    r"|\bimporterror\b|\bversion mismatch\b|\bprobe_env_error\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -59,13 +104,48 @@ class FailoverDecision:
     gate_status: str | None = None
 
 
+def _has_non_device_hint(detail: str) -> bool:
+    return bool(_NON_DEVICE_HINT_RE.search(detail))
+
+
 def _is_device_resource_detail(detail: str) -> bool:
     lower = detail.lower()
-    if any(hint in lower for hint in _NON_DEVICE_ONLY_HINTS):
+    if _has_non_device_hint(lower):
         return False
     if any(hint in lower for hint in _DEVICE_RESOURCE_HINTS):
         return True
     return False
+
+
+def _has_explicit_numerical_failure(obs: dict) -> bool:
+    if not isinstance(obs, dict):
+        return False
+    if obs.get("numericalFailurePreserved") is True:
+        return True
+    if obs.get("numericalOk") is False:
+        return True
+    tests_failed = obs.get("testsFailed")
+    if type(tests_failed) is int and tests_failed > 0:
+        return True
+    return False
+
+
+def _normalize_shared_env_reason(reason: str) -> str:
+    lower = " ".join(str(reason or "").lower().split())
+    lower = re.sub(r"\bnpu:[0-9]+\b", "npu:<dev>", lower)
+    lower = re.sub(r"\b(?:device|card|npu)\s+[0-9]+\b", "device <dev>", lower)
+    lower = re.sub(r"\b[0-9a-f]{16,}\b", "<id>", lower)
+    return lower
+
+
+def _is_shared_software_env_failure(classification: str, reason: str) -> bool:
+    if classification in _SHARED_ENV_CLASSIFICATIONS:
+        return True
+    lower = str(reason or "").lower()
+    return _has_non_device_hint(lower) or any(
+        tok in lower
+        for tok in ("npu-smi", "smi ", "set_env.sh", "ascend_home", "shared library")
+    )
 
 
 def _cause_from_detail(detail: str, default: str) -> str:
@@ -83,6 +163,9 @@ def _classify_blocked_gate(gate: dict) -> tuple[bool, str, str]:
     cfg_obs = gate.get("configObservation") if isinstance(gate.get("configObservation"), dict) else None
     cfg_reason = str(gate.get("configReason") or "")
 
+    if _has_explicit_numerical_failure(obs):
+        return False, "fail", str(obs.get("error") or cfg_reason or "explicit numerical failure")
+
     if "DEPENDENCY_NOT_PASSED" in failures:
         return False, "dependency_not_passed", "DEPENDENCY_NOT_PASSED"
     if "CONFIG_CHECK_MISSING" in failures:
@@ -91,7 +174,7 @@ def _classify_blocked_gate(gate: dict) -> tuple[bool, str, str]:
         return False, "quarantined_recipe", "; ".join(failures)
 
     for item in failures:
-        if "resource busy: npu:" in item.lower():
+        if _DEVICE_RESOURCE_BUSY_RE.search(item.lower()):
             return True, "device_lease_busy", item
 
     if "CONFIG_CHECK_FAILED" in failures:
@@ -99,10 +182,12 @@ def _classify_blocked_gate(gate: dict) -> tuple[bool, str, str]:
             category = str(cfg_obs.get("category") or "")
             detail = str(cfg_obs.get("detail") or "")
             if category == "DEVICE":
+                if _has_non_device_hint(detail) or "smi tool not found" in detail.lower():
+                    return False, "non_device_config_error", detail or cfg_reason or "DEVICE"
                 cause = _cause_from_detail(detail, "device_unavailable")
                 return True, cause, detail or cfg_reason or cause
             if category == "RESOURCE":
-                if _is_device_resource_detail(detail):
+                if _is_device_resource_detail(detail) and "smi tool not found" not in detail.lower():
                     cause = _cause_from_detail(detail, "device_resource_rejected")
                     return True, cause, detail or cfg_reason or cause
                 return False, "non_device_resource_error", detail or cfg_reason or "RESOURCE"
@@ -116,23 +201,32 @@ def _classify_blocked_gate(gate: dict) -> tuple[bool, str, str]:
     health = obs.get("healthMonitoring") if isinstance(obs.get("healthMonitoring"), dict) else {}
     abort = health.get("abort") if isinstance(health.get("abort"), dict) else {}
     abort_kind = str(abort.get("kind") or "").strip().lower()
-    if abort_kind in CONFIRMED_DEVICE_INFRA_CAUSES:
+    if abort_kind in CONFIRMED_DEVICE_INFRA_CAUSES or abort_kind in _RETRYABLE_TIMEOUT_CAUSES:
         return True, abort_kind, str(abort.get("reason") or obs.get("error") or abort_kind)
 
     probe_obs = obs.get("deviceProbe") if isinstance(obs.get("deviceProbe"), dict) else {}
+    active_probe_obs = obs.get("activeDeviceProbe") if isinstance(obs.get("activeDeviceProbe"), dict) else {}
+    err_text = str(obs.get("error") or cfg_reason or "")
     for raw_cause in (
         obs.get("deviceInfraCause"),
         obs.get("failoverCause"),
         obs.get("classification"),
         probe_obs.get("classification"),
+        active_probe_obs.get("failureClassification"),
     ):
         if raw_cause is None:
             continue
         norm = str(raw_cause).strip().lower()
-        if norm in CONFIRMED_DEVICE_INFRA_CAUSES:
-            return True, norm, str(obs.get("error") or cfg_reason or norm)
         if norm in _NON_RETRYABLE_PROBE_CLASSIFICATIONS:
             return False, norm, str(obs.get("error") or cfg_reason or norm)
+        if norm in _RETRYABLE_TIMEOUT_CAUSES:
+            if _has_non_device_hint(err_text):
+                return False, "probe_env_error", err_text or norm
+            return True, norm, err_text or norm
+        if norm in CONFIRMED_DEVICE_INFRA_CAUSES:
+            if _has_non_device_hint(err_text) or "smi tool not found" in err_text.lower():
+                return False, "non_device_config_error", err_text or norm
+            return True, norm, err_text or norm
 
     if obs.get("deviceOccupancy") == "quarantined" or window.get("occupancy") == "quarantined":
         return True, "device_quarantined", str(obs.get("error") or cfg_reason or "device quarantined")
@@ -154,9 +248,13 @@ def _classify_blocked_gate(gate: dict) -> tuple[bool, str, str]:
     if err_cat == "infra":
         err_msg = str(obs.get("error") or cfg_reason or "").lower()
         if (
-            obs.get("deviceOccupancy") == "quarantined"
-            or health.get("outcome") in {"deadline_unreclaimable", "cleanup_incomplete"}
-            or any(tok in err_msg for tok in ("quarantine", "device", "npu", "lease", "reap"))
+            not _has_non_device_hint(err_msg)
+            and "smi tool not found" not in err_msg
+            and (
+                obs.get("deviceOccupancy") == "quarantined"
+                or health.get("outcome") in {"deadline_unreclaimable", "cleanup_incomplete"}
+                or any(tok in err_msg for tok in ("quarantine", "device", "npu", "lease", "reap"))
+            )
         ):
             return True, "device_unavailable", str(obs.get("error") or cfg_reason or "device infra failure")
 
@@ -174,8 +272,16 @@ def classify_failover_eligibility(
             False, "cancelled", status.exit_reason or "execution cancelled"
         )
     if status.state is api.ExecutionState.INTERRUPTED:
+        exit_reason = status.exit_reason or ""
+        if exit_reason.startswith("REQUEST_IDENTITY_CHANGED:") and "SOURCE_IDENTITY_CHANGED" in exit_reason:
+            return FailoverDecision(
+                False,
+                "source_identity_changed",
+                exit_reason,
+                gate_status="STALE",
+            )
         return FailoverDecision(
-            False, "interrupted", status.exit_reason or "execution interrupted"
+            False, "interrupted", exit_reason or "execution interrupted"
         )
     if status.state is not api.ExecutionState.FINISHED:
         return FailoverDecision(
@@ -188,9 +294,9 @@ def classify_failover_eligibility(
         exit_reason = status.exit_reason or ""
         if exit_reason.startswith("RESOURCE_BUSY:"):
             lower = exit_reason.lower()
-            if ("source:" in lower or "build:" in lower) and "npu:" not in lower:
-                return FailoverDecision(False, "non_device_resource_busy", exit_reason)
-            return FailoverDecision(True, "device_lease_busy", exit_reason)
+            if _DEVICE_RESOURCE_BUSY_RE.search(lower):
+                return FailoverDecision(True, "device_lease_busy", exit_reason)
+            return FailoverDecision(False, "non_device_resource_busy", exit_reason)
         return FailoverDecision(
             False,
             "missing_receipt",
@@ -224,6 +330,13 @@ def classify_failover_eligibility(
                 f"gate {gate.get('gateId')} reported {gate.get('status')}",
                 gate_status=receipt_status,
             )
+        if _has_explicit_numerical_failure(gate.get("observations") or {}):
+            return FailoverDecision(
+                False,
+                "fail",
+                f"gate {gate.get('gateId')} recorded explicit numerical/test failure",
+                gate_status="FAIL",
+            )
 
     blocked = [g for g in gates if g.get("status") == "BLOCKED_ENV"]
     if not blocked:
@@ -250,6 +363,40 @@ def classify_failover_eligibility(
     )
 
 
+def expand_adapter_gates(
+    manager: ExecutionManager,
+    workspace_id: str,
+    adapter_id: str,
+) -> list[str]:
+    """Expand all permitted non-quarantined gates of an adapter for a workspace."""
+    try:
+        workspace = manager.config.workspace(workspace_id)
+    except ConfigError as exc:
+        raise api.APIError(
+            api.ErrorCode.UNKNOWN_WORKSPACE, str(exc), field=exc.field
+        ) from None
+    try:
+        manifest = manager.registry.get(adapter_id)
+    except (ManifestError, OSError, ValueError) as exc:
+        raise api.APIError(api.ErrorCode.UNKNOWN_ADAPTER, str(exc)) from None
+    if adapter_id not in workspace.adapters:
+        raise api.APIError(
+            api.ErrorCode.ADAPTER_NOT_ALLOWED,
+            "adapter " + repr(adapter_id) + " is not registered for workspace " + repr(workspace_id),
+            details={"registered": list(workspace.adapters)},
+        )
+    all_gates = list(manifest.gates)
+    quarantined = QUARANTINED_GATES.get(adapter_id, ())
+    selected = [g for g in all_gates if g not in quarantined]
+    if not selected:
+        selected = all_gates
+    if workspace.allowed_gates is not None:
+        filtered = [g for g in selected if g in workspace.allowed_gates]
+        if filtered:
+            selected = filtered
+    return selected
+
+
 def resolve_device_pool(
     manager: ExecutionManager,
     workspace_id: str,
@@ -259,13 +406,15 @@ def resolve_device_pool(
     *,
     target: str | None = None,
     candidate: str | None = None,
+    source: str | None = None,
 ) -> tuple[bool, list[str | None]]:
     """Validate request and resolve bounded authorized candidate device pool."""
     workspace, manifest, ordered, _binding = manager._resolve(
-        workspace_id, adapter_id, list(gates), target, candidate
+        workspace_id, adapter_id, list(gates), target, candidate, source=source
     )
+    effective_source = manager._resolve_source(workspace, source)
     needs_device = adapter_id.endswith("-npu") and any(
-        manifest.resolve_recipe(manifest.gates[gate_id]["recipeId"], workspace.source_root).uses_device
+        manifest.resolve_recipe(manifest.gates[gate_id]["recipeId"], effective_source).uses_device
         for gate_id in ordered
     )
 
@@ -323,13 +472,15 @@ def run_pool(
     *,
     workspace: str,
     adapter: str,
-    gates: list[str],
+    gates: list[str] | None = None,
+    all_gates: bool = False,
     device_pool: list[str] | tuple[str, ...] | None = None,
     deadline_seconds: float = 1800.0,
     poll_interval: float = 1.0,
     request_id_prefix: str | None = None,
     target: str | None = None,
     candidate: str | None = None,
+    source: str | None = None,
     verify: bool = False,
     time_mod=None,
 ) -> dict:
@@ -358,156 +509,315 @@ def run_pool(
             field="poll_interval",
         )
 
+    if all_gates:
+        if gates:
+            raise api.APIError(
+                api.ErrorCode.INVALID_REQUEST,
+                "cannot pass both gates and all_gates=True",
+                field="gates",
+            )
+        selected_gates = expand_adapter_gates(manager, workspace, adapter)
+    else:
+        selected_gates = list(gates or [])
+
     _needs_device, candidates = resolve_device_pool(
         manager,
         workspace,
         adapter,
-        gates,
+        selected_gates,
         device_pool,
         target=target,
         candidate=candidate,
+        source=source,
     )
+    ws_entry = manager.config.workspace(workspace)
+    effective_source = manager._resolve_source(ws_entry, source)
+    try:
+        initial_source = snapshot(effective_source)
+    except (OSError, ValueError) as exc:
+        raise api.APIError(
+            api.ErrorCode.INVALID_REQUEST,
+            "workspace source cannot be snapshotted: " + str(exc),
+            field="source",
+        ) from None
 
     deadline = clock.monotonic() + float(deadline_seconds)
     attempts: list[dict] = []
+    seen_shared_env_errors: set[tuple[str, str]] = set()
     deadline_exceeded = False
+    active_execution_id: str | None = None
+    active_device: str | None = None
+    active_index: int = 0
 
-    for index, device_id in enumerate(candidates):
-        remaining = deadline - clock.monotonic()
-        if remaining <= 0:
-            deadline_exceeded = True
-            break
+    def _stale_source_result(reason: str) -> dict:
+        last = attempts[-1] if attempts else {}
+        return {
+            "status": "STALE",
+            "workspace": workspace,
+            "adapter": adapter,
+            "gates": list(selected_gates),
+            "source": str(effective_source),
+            "selectedDeviceId": None,
+            "executionId": last.get("executionId"),
+            "runId": last.get("runId"),
+            "receiptPath": last.get("receiptPath"),
+            "candidatePool": [c for c in candidates if c is not None],
+            "attempts": attempts,
+            "exhausted": False,
+            "deadlineExceeded": False,
+            "classification": "source_identity_changed",
+            "reason": reason,
+        }
 
-        req_id = None
-        if request_id_prefix:
-            req_id = f"{request_id_prefix}-{index}-{device_id if device_id is not None else 'none'}"
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    if on_main_thread:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
 
-        status = manager.submit(
-            api.ExecutionRequest(
-                workspace=workspace,
-                adapter=adapter,
-                gates=list(gates),
-                request_id=req_id,
-                target=target,
-                candidate=candidate,
-                device_id=device_id,
-            )
-        )
+        def _handle_sigterm(signum, frame):
+            raise KeyboardInterrupt("run-pool cancelled by SIGTERM")
 
-        while not _terminal(status.state.value):
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        for index, device_id in enumerate(candidates):
+            active_index = index
+            active_device = device_id
             remaining = deadline - clock.monotonic()
             if remaining <= 0:
                 deadline_exceeded = True
-                status = manager.cancel(status.execution_id)
                 break
-            wait_step = min(float(poll_interval), remaining, 60.0)
-            status = manager.wait(status.execution_id, timeout=wait_step).status
 
-        receipt = None
-        receipt_path = None
-        if status.run_id is not None:
             try:
-                receipt = manager.evidence.read(status.run_id)
-                receipt_path = str(manager.evidence.directory(status.run_id) / "receipt.json")
-            except (OSError, ValueError):
-                receipt = None
-
-        decision = classify_failover_eligibility(status, receipt)
-        attempt_device = status.device_id if status.device_id is not None else device_id
-        attempt_record = {
-            "attemptIndex": index,
-            "executionId": status.execution_id,
-            "runId": status.run_id,
-            "deviceId": attempt_device,
-            "state": status.state.value,
-            "gateStatus": decision.gate_status,
-            "receiptPath": receipt_path,
-            "retryable": decision.retryable,
-            "classification": decision.classification,
-            "reason": decision.reason,
-        }
-        attempts.append(attempt_record)
-
-        if decision.classification == "pass":
-            overall_status = "PASS"
-            verification_payload = None
-            if verify:
-                req_ver = manager.verify_requirements(
-                    api.VerificationRequirement(
-                        workspace=workspace,
-                        adapter=adapter,
-                        required_gates=list(gates),
-                        run_id=status.run_id,
-                        target=target,
-                        candidate=candidate,
-                    )
-                ) if hasattr(manager, "verify_requirements") else verify_requirements(
-                    api.VerificationRequirement(
-                        workspace=workspace,
-                        adapter=adapter,
-                        required_gates=list(gates),
-                        run_id=status.run_id,
-                        target=target,
-                        candidate=candidate,
-                    ),
-                    config=manager.config,
-                    registry=manager.registry,
-                    store=manager.evidence,
+                current_source = snapshot(effective_source)
+            except (OSError, ValueError) as exc:
+                return _stale_source_result("SOURCE_IDENTITY_CHANGED: " + str(exc))
+            if current_source != initial_source:
+                return _stale_source_result(
+                    "SOURCE_IDENTITY_CHANGED: source modified between failover attempts"
                 )
-                verification_payload = api.jsonable(req_ver)
-                if not req_ver.satisfied:
-                    overall_status = req_ver.status.value
-            result = {
-                "status": overall_status,
-                "workspace": workspace,
-                "adapter": adapter,
-                "gates": list(gates),
-                "selectedDeviceId": attempt_device,
+
+            req_id = None
+            if request_id_prefix:
+                req_id = f"{request_id_prefix}-{index}-{device_id if device_id is not None else 'none'}"
+
+            try:
+                status = manager.submit(
+                    api.ExecutionRequest(
+                        workspace=workspace,
+                        adapter=adapter,
+                        gates=list(selected_gates),
+                        request_id=req_id,
+                        target=target,
+                        candidate=candidate,
+                        device_id=device_id,
+                        source=source,
+                        expected_source_identity=initial_source,
+                    )
+                )
+            except api.APIError as exc:
+                if exc.code is api.ErrorCode.RECEIPT_STALE:
+                    return _stale_source_result(exc.message)
+                raise
+
+            active_execution_id = status.execution_id
+
+            while not _terminal(status.state.value):
+                remaining = deadline - clock.monotonic()
+                if remaining <= 0:
+                    deadline_exceeded = True
+                    status = manager.cancel(status.execution_id)
+                    break
+                wait_step = min(float(poll_interval), remaining, 60.0)
+                status = manager.wait(status.execution_id, timeout=wait_step).status
+
+            active_execution_id = None
+
+            receipt = None
+            receipt_path = None
+            if status.run_id is not None:
+                try:
+                    receipt = manager.evidence.read(status.run_id)
+                    receipt_path = str(manager.evidence.directory(status.run_id) / "receipt.json")
+                except (OSError, ValueError):
+                    receipt = None
+
+            decision = classify_failover_eligibility(status, receipt)
+            attempt_device = status.device_id if status.device_id is not None else device_id
+            attempt_record = {
+                "attemptIndex": index,
                 "executionId": status.execution_id,
                 "runId": status.run_id,
+                "deviceId": attempt_device,
+                "state": status.state.value,
+                "gateStatus": decision.gate_status,
                 "receiptPath": receipt_path,
-                "candidatePool": [c for c in candidates if c is not None],
-                "attempts": attempts,
-                "exhausted": False,
-                "deadlineExceeded": False,
-            }
-            if verification_payload is not None:
-                result["verification"] = verification_payload
-            return result
-
-        if deadline_exceeded:
-            break
-
-        if not decision.retryable:
-            non_retry_status = decision.gate_status or (
-                "CANCELLED"
-                if status.state is api.ExecutionState.CANCELLED
-                else "INTERRUPTED"
-                if status.state is api.ExecutionState.INTERRUPTED
-                else "FAIL"
-            )
-            return {
-                "status": non_retry_status,
-                "workspace": workspace,
-                "adapter": adapter,
-                "gates": list(gates),
-                "selectedDeviceId": None,
-                "executionId": status.execution_id,
-                "runId": status.run_id,
-                "receiptPath": receipt_path,
-                "candidatePool": [c for c in candidates if c is not None],
-                "attempts": attempts,
-                "exhausted": False,
-                "deadlineExceeded": False,
+                "retryable": decision.retryable,
+                "classification": decision.classification,
                 "reason": decision.reason,
             }
+            attempts.append(attempt_record)
+
+            if decision.classification == "pass":
+                overall_status = "PASS"
+                verification_payload = None
+                if verify:
+                    req_ver = manager.verify_requirements(
+                        api.VerificationRequirement(
+                            workspace=workspace,
+                            adapter=adapter,
+                            required_gates=list(selected_gates),
+                            run_id=status.run_id,
+                            target=target,
+                            candidate=candidate,
+                            source=source,
+                        )
+                    ) if hasattr(manager, "verify_requirements") else verify_requirements(
+                        api.VerificationRequirement(
+                            workspace=workspace,
+                            adapter=adapter,
+                            required_gates=list(selected_gates),
+                            run_id=status.run_id,
+                            target=target,
+                            candidate=candidate,
+                            source=source,
+                        ),
+                        config=manager.config,
+                        registry=manager.registry,
+                        store=manager.evidence,
+                    )
+                    verification_payload = api.jsonable(req_ver)
+                    if not req_ver.satisfied:
+                        overall_status = req_ver.status.value
+                result = {
+                    "status": overall_status,
+                    "workspace": workspace,
+                    "adapter": adapter,
+                    "gates": list(selected_gates),
+                    "source": str(effective_source),
+                    "selectedDeviceId": attempt_device,
+                    "executionId": status.execution_id,
+                    "runId": status.run_id,
+                    "receiptPath": receipt_path,
+                    "candidatePool": [c for c in candidates if c is not None],
+                    "attempts": attempts,
+                    "exhausted": False,
+                    "deadlineExceeded": False,
+                }
+                if verification_payload is not None:
+                    result["verification"] = verification_payload
+                return result
+
+            if deadline_exceeded:
+                break
+
+            if not decision.retryable:
+                non_retry_status = decision.gate_status or (
+                    "CANCELLED"
+                    if status.state is api.ExecutionState.CANCELLED
+                    else "INTERRUPTED"
+                    if status.state is api.ExecutionState.INTERRUPTED
+                    else "FAIL"
+                )
+                return {
+                    "status": non_retry_status,
+                    "workspace": workspace,
+                    "adapter": adapter,
+                    "gates": list(selected_gates),
+                    "source": str(effective_source),
+                    "selectedDeviceId": None,
+                    "executionId": status.execution_id,
+                    "runId": status.run_id,
+                    "receiptPath": receipt_path,
+                    "candidatePool": [c for c in candidates if c is not None],
+                    "attempts": attempts,
+                    "exhausted": False,
+                    "deadlineExceeded": False,
+                    "reason": decision.reason,
+                }
+
+            if _is_shared_software_env_failure(decision.classification, decision.reason):
+                shared_key = (
+                    decision.classification,
+                    _normalize_shared_env_reason(decision.reason),
+                )
+                if shared_key in seen_shared_env_errors:
+                    return {
+                        "status": "BLOCKED_ENV",
+                        "workspace": workspace,
+                        "adapter": adapter,
+                        "gates": list(selected_gates),
+                        "source": str(effective_source),
+                        "selectedDeviceId": None,
+                        "executionId": status.execution_id,
+                        "runId": status.run_id,
+                        "receiptPath": receipt_path,
+                        "candidatePool": [c for c in candidates if c is not None],
+                        "attempts": attempts,
+                        "exhausted": False,
+                        "deadlineExceeded": False,
+                        "sharedEnvErrorRepeated": True,
+                        "reason": (
+                            f"identical shared software/environment error repeated across cards "
+                            f"({decision.classification}): {decision.reason}"
+                        ),
+                    }
+                seen_shared_env_errors.add(shared_key)
+    except KeyboardInterrupt as exc:
+        cancel_status = None
+        if active_execution_id is not None:
+            try:
+                cancel_status = manager.cancel(active_execution_id)
+            except api.APIError:
+                cancel_status = None
+            attempts.append({
+                "attemptIndex": active_index,
+                "executionId": active_execution_id,
+                "runId": cancel_status.run_id if cancel_status is not None else None,
+                "deviceId": (
+                    cancel_status.device_id
+                    if cancel_status is not None and cancel_status.device_id is not None
+                    else active_device
+                ),
+                "state": (
+                    cancel_status.state.value
+                    if cancel_status is not None
+                    else api.ExecutionState.CANCELLED.value
+                ),
+                "gateStatus": None,
+                "receiptPath": None,
+                "retryable": False,
+                "classification": "cancelled",
+                "reason": str(exc) or "cancelled by signal",
+            })
+        last = attempts[-1] if attempts else {}
+        return {
+            "status": "CANCELLED",
+            "workspace": workspace,
+            "adapter": adapter,
+            "gates": list(selected_gates),
+            "source": str(effective_source),
+            "selectedDeviceId": None,
+            "executionId": last.get("executionId"),
+            "runId": last.get("runId"),
+            "receiptPath": last.get("receiptPath"),
+            "candidatePool": [c for c in candidates if c is not None],
+            "attempts": attempts,
+            "exhausted": False,
+            "deadlineExceeded": False,
+            "reason": str(exc) or "cancelled by signal",
+        }
+    finally:
+        if on_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     last = attempts[-1] if attempts else {}
     return {
         "status": "BLOCKED_ENV",
         "workspace": workspace,
         "adapter": adapter,
-        "gates": list(gates),
+        "gates": list(selected_gates),
+        "source": str(effective_source),
         "selectedDeviceId": None,
         "executionId": last.get("executionId"),
         "runId": last.get("runId"),

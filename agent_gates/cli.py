@@ -1,6 +1,7 @@
 """The agent-gates command line; execution uses installed fixed recipes only."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from .engine import Engine
@@ -8,10 +9,11 @@ from .evidence import EvidenceStore
 from .registry import Registry
 from . import dynamic_target
 from .api_types import APIError, ExecutionRequest, VerificationRequirement, jsonable
-from .config import ConfigError
+from .config import ConfigError, DEFAULT_CONFIG_PATH, load as load_config
 from .docker_quarantine import QUARANTINED_ADAPTERS, QUARANTINED_GATES
 from .execution import ExecutionManager
 from .failover import parse_device_pool_arg, run_pool
+from .locking import DEVICE_LOCK_ROOT_ENV
 from .verify_requirements import verify_requirements
 
 
@@ -50,6 +52,7 @@ def parser():
             command.add_argument("--request-id")
             command.add_argument("--target")
             command.add_argument("--candidate")
+            command.add_argument("--source", type=str, help="optional linked worktree source root")
             command.add_argument(
                 "--device-id",
                 help="authorized NPU card for this execution; omit for the configured default")
@@ -64,30 +67,53 @@ def parser():
             command.add_argument("--run-id", required=True)
             command.add_argument("--target")
             command.add_argument("--candidate")
+            command.add_argument("--source", type=str, help="optional linked worktree source root")
         if name == "run-pool":
             command.add_argument("--workspace", required=True)
             command.add_argument("--adapter", required=True)
-            command.add_argument("--gate", action="append", required=True)
+            pool_selection = command.add_mutually_exclusive_group(required=True)
+            pool_selection.add_argument("--gate", action="append", help="gate ID; dependencies run first")
+            pool_selection.add_argument("--all", action="store_true", help="run every gate in this adapter")
             command.add_argument("--device-pool", help="comma-separated authorized NPU device IDs")
             command.add_argument("--deadline-seconds", type=float, default=1800.0)
             command.add_argument("--poll-interval", type=float, default=1.0)
             command.add_argument("--request-id-prefix")
             command.add_argument("--target")
             command.add_argument("--candidate")
+            command.add_argument("--source", type=str, help="optional linked worktree source root")
             command.add_argument("--verify-requirements", action="store_true")
     return root
+
+
+def _configured_device_lock_root() -> Path | None:
+    if (os.environ.get(DEVICE_LOCK_ROOT_ENV) or "").strip():
+        return None
+    explicit_cfg = (os.environ.get("AGENT_GATES_CONFIG") or "").strip()
+    cfg_path = Path(explicit_cfg) if explicit_cfg else DEFAULT_CONFIG_PATH
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = load_config(cfg_path)
+    except ConfigError:
+        return None
+    return cfg.devices.device_lock_root
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     registry = Registry()
     store = EvidenceStore(args.evidence_root)
-    engine = Engine(registry=registry, store=store)
     # Asynchronous verbs resolve machine parameters from the local
     # configuration and delegate to the worker; they must not construct an
     # Engine, which would run gates in this process.
     if args.command in {"submit", "status", "wait", "cancel", "verify-requirements", "run-pool"}:
         return _async_command(args)
+    configured_dev_lock = _configured_device_lock_root()
+    had_dev_lock_env = DEVICE_LOCK_ROOT_ENV in os.environ
+    prev_dev_lock_env = os.environ.get(DEVICE_LOCK_ROOT_ENV)
+    if configured_dev_lock is not None:
+        os.environ[DEVICE_LOCK_ROOT_ENV] = str(configured_dev_lock)
+    engine = Engine(registry=registry, store=store, device_lock_root=configured_dev_lock)
     try:
         if args.command == "list":
             result = {
@@ -184,6 +210,11 @@ def main(argv=None):
         else:
             print(f"BLOCKED_ENV: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if had_dev_lock_env:
+            os.environ[DEVICE_LOCK_ROOT_ENV] = prev_dev_lock_env
+        elif configured_dev_lock is not None:
+            os.environ.pop(DEVICE_LOCK_ROOT_ENV, None)
 
 
 def _emit(payload, args, status_ok=True):
@@ -200,7 +231,7 @@ def _async_command(args):
             request = ExecutionRequest(workspace=args.workspace, adapter=args.adapter,
                                        gates=args.gate, request_id=args.request_id,
                                        target=args.target, candidate=args.candidate,
-                                       device_id=args.device_id)
+                                       device_id=args.device_id, source=args.source)
             return _emit(manager.submit(request), args)
         if args.command == "status":
             return _emit(manager.status(args.execution_id), args)
@@ -218,18 +249,21 @@ def _async_command(args):
                 workspace=args.workspace,
                 adapter=args.adapter,
                 gates=args.gate,
+                all_gates=bool(args.all),
                 device_pool=pool,
                 deadline_seconds=args.deadline_seconds,
                 poll_interval=args.poll_interval,
                 request_id_prefix=args.request_id_prefix,
                 target=args.target,
                 candidate=args.candidate,
+                source=args.source,
                 verify=args.verify_requirements,
             )
             return _emit(result, args, status_ok=(result["status"] == "PASS"))
         requirement = VerificationRequirement(workspace=args.workspace, adapter=args.adapter,
                                               required_gates=args.gate, run_id=args.run_id,
-                                              target=args.target, candidate=args.candidate)
+                                              target=args.target, candidate=args.candidate,
+                                              source=args.source)
         result = verify_requirements(requirement, config=manager.config,
                                      registry=manager.registry, store=manager.evidence)
         return _emit(result, args, status_ok=result.satisfied)

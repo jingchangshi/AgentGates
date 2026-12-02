@@ -206,13 +206,15 @@ class Devices:
     holds. That is a policy choice, not a precondition for running at all.
     """
 
-    __slots__ = ("allowed", "default_device", "require_exclusive", "smi_command")
+    __slots__ = ("allowed", "default_device", "require_exclusive", "smi_command", "device_lock_root")
 
-    def __init__(self, allowed, default_device, require_exclusive, smi_command):
+    def __init__(self, allowed, default_device, require_exclusive, smi_command,
+                 device_lock_root=None):
         self.allowed = allowed
         self.default_device = default_device
         self.require_exclusive = require_exclusive
         self.smi_command = smi_command
+        self.device_lock_root = device_lock_root
 
     def permits(self, device_id):
         """Whether this configuration allows one device id."""
@@ -462,7 +464,7 @@ def from_mapping(raw, *, path=None):
     _check_unknown_keys(
         devices_raw,
         ("allowed_npu_devices", "authorized_npu_devices", "default_npu_device",
-         "require_exclusive_device", "smi_command"),
+         "require_exclusive_device", "smi_command", "device_lock_root"),
         "devices",
     )
     # "allowed" is an optional RESTRICTION. Absent, empty, or explicitly null
@@ -505,7 +507,14 @@ def from_mapping(raw, *, path=None):
     smi = devices_raw.get("smi_command", "npu-smi")
     if not isinstance(smi, str) or not smi.strip():
         raise ConfigError("devices.smi_command", "must be a nonempty string")
-    devices = Devices(allowed, default_device, exclusive_raw, smi)
+    device_lock_root = None
+    if devices_raw.get("device_lock_root") is not None:
+        device_lock_root = _canonical_directory(
+            devices_raw["device_lock_root"],
+            "devices.device_lock_root",
+            must_exist=False,
+        )
+    devices = Devices(allowed, default_device, exclusive_raw, smi, device_lock_root=device_lock_root)
 
     def _workspace_payload(ws):
         item = {

@@ -58,6 +58,56 @@ def source_root(path: Path) -> Path:
     return path
 
 
+def _git_common_dir(repo: Path) -> Path:
+    result = git(repo, "rev-parse", "--git-common-dir")
+    if result.returncode != 0:
+        raise ValueError(f"source is not a Git worktree: {repo}")
+    raw = os.fsdecode(result.stdout.rstrip(b"\n")).strip()
+    if not raw:
+        raise ValueError(f"cannot determine Git common dir for {repo}")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = repo / candidate
+    return candidate.resolve(strict=True)
+
+
+def resolve_workspace_source(workspace_source_root: Path,
+                             requested_source: str | Path | None) -> Path:
+    """Resolve the effective source root for a workspace, validating linked worktrees."""
+    ws_root = source_root(Path(workspace_source_root))
+    if requested_source is None:
+        return ws_root
+    if isinstance(requested_source, str) and not requested_source.strip():
+        raise ValueError("source must be a nonempty directory path")
+    raw = Path(os.path.expanduser(str(requested_source)))
+    if not raw.is_absolute():
+        raw = Path(os.path.abspath(raw))
+    if raw.is_symlink():
+        raise ValueError("source must not be a symlink")
+    for parent in raw.parents:
+        if parent.is_symlink():
+            raise ValueError(f"source parent component is a symlink: {parent}")
+    if not raw.exists() or not raw.is_dir():
+        raise ValueError(f"source does not exist or is not a directory: {raw}")
+    resolved = source_root(raw)
+    if os.path.realpath(str(resolved)) == os.path.realpath(str(ws_root)):
+        return resolved
+    top = git(resolved, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        raise ValueError(f"linked worktree source must be a Git repository: {resolved}")
+    top_resolved = Path(os.fsdecode(top.stdout.rstrip(b"\n"))).resolve(strict=True)
+    if top_resolved != resolved:
+        raise ValueError("--source must name the repository or worktree root")
+    inside = git(resolved, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0 or inside.stdout.decode(errors="replace").strip() != "true":
+        raise ValueError(f"source is not a Git worktree: {resolved}")
+    if _git_common_dir(resolved) != _git_common_dir(ws_root):
+        raise ValueError(
+            f"source {resolved} is not a linked worktree of workspace repository {ws_root}"
+        )
+    return resolved
+
+
 def snapshot(root: Path, *, _nested=False) -> dict:
     root = Path(root).resolve(strict=True) if _nested else source_root(root)
     top = git(root, "rev-parse", "--show-toplevel")

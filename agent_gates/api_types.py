@@ -262,6 +262,8 @@ class ExecutionRequest(_Model):
     target: str | None = None
     candidate: str | None = None
     device_id: str | None = None
+    source: str | None = None
+    expected_source_identity: dict[str, Any] | None = None
 
 
 class GateResult(_Model):
@@ -352,6 +354,7 @@ class VerificationRequirement(_Model):
     # so the refusal token can name which half was missing.
     target: str | None = None
     candidate: str | None = None
+    source: str | None = None
 
 
 class RequirementVerificationResult(_Model):
