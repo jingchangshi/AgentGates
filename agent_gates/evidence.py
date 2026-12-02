@@ -179,6 +179,9 @@ class EvidenceStore:
                     terminal = strict_json(Path(process["processResult"]["path"]).read_text())
                     if any(not equal(process.get(key), value) for key, value in terminal.items()):
                         raise ValueError("receipt differs from terminal process evidence")
+                active_probe = gate.get("activeDeviceProbe")
+                if active_probe is not None:
+                    self._verify_active_probe_logs(active_probe, directory)
                 if gate.get("executable") and not self._matches(gate["executable"]):
                     return self._result(run_id, "STALE", ["EXECUTABLE_IDENTITY_CHANGED"])
                 for artifact in gate.get("artifacts", []):
@@ -202,12 +205,31 @@ class EvidenceStore:
                         if any(".so" in Path(item["path"]).name and item["path"] not in before for item in gate["artifacts"]):
                             raise ValueError("native artifact pretest identity missing")
                     passed.add(gate["gateId"])
+            if receipt.get("activeDeviceProbe") is not None:
+                self._verify_active_probe_logs(receipt["activeDeviceProbe"], directory)
             expected_status = aggregate(receipt["gates"])
             if receipt["status"] != expected_status:
                 raise ValueError("receipt aggregate status mismatch")
             return self._result(run_id, expected_status, [failure for gate in receipt["gates"] for failure in gate["failures"]])
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             return self._result(run_id, "INVALID_EVIDENCE", [str(exc)])
+
+    def _verify_active_probe_logs(self, active_probe, directory: Path):
+        if not isinstance(active_probe, dict):
+            raise ValueError("invalid activeDeviceProbe payload")
+        logs = active_probe.get("logs")
+        if logs is None:
+            return
+        if not isinstance(logs, dict):
+            raise ValueError("invalid activeDeviceProbe logs mapping")
+        for key in ("stdout", "stderr", "report"):
+            reference = logs.get(key)
+            if reference is None:
+                continue
+            if not isinstance(reference, dict) or "path" not in reference:
+                raise ValueError(f"invalid activeDeviceProbe log reference: {key}")
+            if not Path(reference["path"]).resolve().is_relative_to(directory.resolve()) or not self._matches(reference):
+                raise ValueError("active device probe log evidence changed or escaped run directory")
 
     @staticmethod
     def _matches(reference):

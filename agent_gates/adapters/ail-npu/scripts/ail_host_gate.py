@@ -247,6 +247,9 @@ def _classify_device_runtime_cause(
         abort_kind = str(health["abort"].get("kind") or "").strip().lower()
         if abort_kind:
             return abort_kind
+    explicit_cause = getattr(exc, "failover_cause", None)
+    if explicit_cause:
+        return str(explicit_cause).strip().lower()
     if exc.occupancy == "quarantined":
         return "device_quarantined"
     if isinstance(exc.occupancy, str) and exc.occupancy.startswith("shared("):

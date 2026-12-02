@@ -134,6 +134,7 @@ def run_execution(execution_id: str, *, store: ExecutionStore, config, engine=No
     binding = request.get("dynamic_target")
     expected_candidate = binding.get("candidate") if isinstance(binding, dict) else None
     try:
+        probe_config = config.effective_probe(adapter) if hasattr(config, "effective_probe") else None
         receipt = engine.run(adapter, source, gates,
                              env_file=adapter_entry.env_file,
                              device_id=device_id,
@@ -141,7 +142,9 @@ def run_execution(execution_id: str, *, store: ExecutionStore, config, engine=No
                              target=request.get("target"),
                              candidate=request.get("candidate"),
                              expected_source=request.get("source_identity"),
-                             expected_candidate=expected_candidate)
+                             expected_candidate=expected_candidate,
+                             probe_config=probe_config,
+                             deadline_epoch=request.get("deadline_epoch"))
     except TargetRequestError as exc:
         # The request no longer describes the tree, so nothing ran. This is a
         # refusal of the queued request, not a gate verdict: publishing FAIL or

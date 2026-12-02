@@ -17,6 +17,7 @@ import time
 
 from . import api_types as api
 from .config import ConfigError
+from .device_probe import run_passive_probe, validate_probe_environment
 from .docker_quarantine import QUARANTINED_GATES
 from .execution import ExecutionManager, _terminal
 from .manifest import ManifestError
@@ -205,20 +206,24 @@ def _classify_blocked_gate(gate: dict) -> tuple[bool, str, str]:
         return True, abort_kind, str(abort.get("reason") or obs.get("error") or abort_kind)
 
     probe_obs = obs.get("deviceProbe") if isinstance(obs.get("deviceProbe"), dict) else {}
-    active_probe_obs = obs.get("activeDeviceProbe") if isinstance(obs.get("activeDeviceProbe"), dict) else {}
-    err_text = str(obs.get("error") or cfg_reason or "")
+    active_probe_obs = (
+        gate.get("activeDeviceProbe")
+        if isinstance(gate.get("activeDeviceProbe"), dict)
+        else (obs.get("activeDeviceProbe") if isinstance(obs.get("activeDeviceProbe"), dict) else {})
+    )
+    err_text = str(obs.get("error") or active_probe_obs.get("error") or cfg_reason or "")
     for raw_cause in (
+        active_probe_obs.get("failureClassification"),
         obs.get("deviceInfraCause"),
         obs.get("failoverCause"),
         obs.get("classification"),
         probe_obs.get("classification"),
-        active_probe_obs.get("failureClassification"),
     ):
         if raw_cause is None:
             continue
         norm = str(raw_cause).strip().lower()
         if norm in _NON_RETRYABLE_PROBE_CLASSIFICATIONS:
-            return False, norm, str(obs.get("error") or cfg_reason or norm)
+            return False, norm, err_text or norm
         if norm in _RETRYABLE_TIMEOUT_CAUSES:
             if _has_non_device_hint(err_text):
                 return False, "probe_env_error", err_text or norm
@@ -482,6 +487,8 @@ def run_pool(
     candidate: str | None = None,
     source: str | None = None,
     verify: bool = False,
+    device_lock_root=None,
+    passive_probe_fn=None,
     time_mod=None,
 ) -> dict:
     """Execute one request across a finite authorized device pool with bounded failover."""
@@ -530,6 +537,21 @@ def run_pool(
         candidate=candidate,
         source=source,
     )
+    probe_cfg = (
+        manager.config.effective_probe(adapter)
+        if hasattr(manager.config, "effective_probe")
+        else None
+    )
+    if _needs_device and probe_cfg is not None and probe_cfg.enabled:
+        try:
+            validate_probe_environment(probe_cfg, field_prefix=f"adapters.{adapter}.probe")
+        except ConfigError as exc:
+            raise api.APIError(
+                api.ErrorCode.CONFIG_INVALID,
+                str(exc),
+                field=exc.field,
+            ) from None
+
     ws_entry = manager.config.workspace(workspace)
     effective_source = manager._resolve_source(ws_entry, source)
     try:
@@ -597,10 +619,96 @@ def run_pool(
                     "SOURCE_IDENTITY_CHANGED: source modified between failover attempts"
                 )
 
+            l0_result = None
+            if (
+                _needs_device
+                and device_id is not None
+                and probe_cfg is not None
+                and probe_cfg.enabled
+            ):
+                l0_runner = passive_probe_fn or run_passive_probe
+                l0_result = l0_runner(
+                    device_id,
+                    config=manager.config,
+                    workspace_id=workspace,
+                    device_lock_root=device_lock_root,
+                    timeout=min(5.0, max(0.5, remaining)),
+                )
+                if not l0_result.get("ok"):
+                    l0_class = str(l0_result.get("classification") or "device_unavailable")
+                    l0_reason = str(l0_result.get("error") or "L0 passive probe failed")
+                    l0_retryable = bool(l0_result.get("retryable", True))
+                    attempt_record = {
+                        "attemptIndex": index,
+                        "executionId": None,
+                        "runId": None,
+                        "deviceId": device_id,
+                        "state": "BLOCKED_ENV",
+                        "gateStatus": "BLOCKED_ENV",
+                        "receiptPath": None,
+                        "retryable": l0_retryable,
+                        "classification": l0_class,
+                        "reason": l0_reason,
+                        "passiveProbe": l0_result,
+                    }
+                    attempts.append(attempt_record)
+                    if not l0_retryable:
+                        return {
+                            "status": "BLOCKED_ENV",
+                            "workspace": workspace,
+                            "adapter": adapter,
+                            "gates": list(selected_gates),
+                            "source": str(effective_source),
+                            "selectedDeviceId": None,
+                            "executionId": None,
+                            "runId": None,
+                            "receiptPath": None,
+                            "candidatePool": [c for c in candidates if c is not None],
+                            "attempts": attempts,
+                            "exhausted": False,
+                            "deadlineExceeded": False,
+                            "reason": l0_reason,
+                        }
+                    if _is_shared_software_env_failure(l0_class, l0_reason):
+                        shared_key = (l0_class, _normalize_shared_env_reason(l0_reason))
+                        if shared_key in seen_shared_env_errors:
+                            return {
+                                "status": "BLOCKED_ENV",
+                                "workspace": workspace,
+                                "adapter": adapter,
+                                "gates": list(selected_gates),
+                                "source": str(effective_source),
+                                "selectedDeviceId": None,
+                                "executionId": None,
+                                "runId": None,
+                                "receiptPath": None,
+                                "candidatePool": [c for c in candidates if c is not None],
+                                "attempts": attempts,
+                                "exhausted": False,
+                                "deadlineExceeded": False,
+                                "sharedEnvErrorRepeated": True,
+                                "reason": (
+                                    f"identical shared software/environment error repeated across cards "
+                                    f"({l0_class}): {l0_reason}"
+                                ),
+                            }
+                        seen_shared_env_errors.add(shared_key)
+                    continue
+
+                remaining = deadline - clock.monotonic()
+                if remaining <= 0:
+                    deadline_exceeded = True
+                    break
+
             req_id = None
             if request_id_prefix:
                 req_id = f"{request_id_prefix}-{index}-{device_id if device_id is not None else 'none'}"
 
+            submit_deadline_epoch = (
+                time.time() + float(remaining)
+                if _needs_device and probe_cfg is not None and probe_cfg.enabled
+                else None
+            )
             try:
                 status = manager.submit(
                     api.ExecutionRequest(
@@ -613,7 +721,8 @@ def run_pool(
                         device_id=device_id,
                         source=source,
                         expected_source_identity=initial_source,
-                    )
+                    ),
+                    deadline_epoch=submit_deadline_epoch,
                 )
             except api.APIError as exc:
                 if exc.code is api.ErrorCode.RECEIPT_STALE:
@@ -656,6 +765,10 @@ def run_pool(
                 "classification": decision.classification,
                 "reason": decision.reason,
             }
+            if l0_result is not None:
+                attempt_record["passiveProbe"] = l0_result
+            if isinstance(receipt, dict) and receipt.get("activeDeviceProbe") is not None:
+                attempt_record["activeDeviceProbe"] = receipt["activeDeviceProbe"]
             attempts.append(attempt_record)
 
             if decision.classification == "pass":
@@ -706,6 +819,8 @@ def run_pool(
                 }
                 if verification_payload is not None:
                     result["verification"] = verification_payload
+                if isinstance(receipt, dict) and receipt.get("activeDeviceProbe") is not None:
+                    result["activeDeviceProbe"] = receipt["activeDeviceProbe"]
                 return result
 
             if deadline_exceeded:

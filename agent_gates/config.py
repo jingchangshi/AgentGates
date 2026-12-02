@@ -12,8 +12,10 @@ wrote the file.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,6 +38,17 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config/agent-gates/config.toml"
 ID = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 
 EXECUTION_BACKENDS = ("systemd",)
+PROBE_TYPES = ("torch-npu", "pypto")
+PROBE_ALLOWED_KEYS = (
+    "enabled",
+    "type",
+    "cann_setup",
+    "conda_sh",
+    "conda_env",
+    "python",
+    "timeout_seconds",
+    "bf16_gemm",
+)
 
 # The interpreter a worker unit runs under. Recorded at install time so a
 # template unit never has to guess which Python has agent_gates installed.
@@ -165,14 +178,150 @@ class Workspace:
         return f"Workspace({self.id!r}, {str(self.source_root)!r})"
 
 
+def _probe_python_path(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(field, "must be a nonempty path string")
+    raw = Path(os.path.expanduser(value))
+    if not raw.is_absolute():
+        raise ConfigError(field, "must be an absolute path")
+    if ".." in raw.parts:
+        raise ConfigError(field, "must not contain '..' components")
+    if not raw.is_file():
+        raise ConfigError(field, "does not exist")
+    # Preserve leaf symlink (e.g. conda/venv python3 -> python3.12) so pyvenv.cfg/env lookup stays intact.
+    return Path(os.path.abspath(str(raw)))
+
+
+@dataclass(frozen=True)
+class ProbeConfig:
+    """Optional two-layer active NPU probe configuration."""
+
+    enabled: bool = False
+    probe_type: str = "torch-npu"
+    cann_setup: Path | None = None
+    conda_sh: Path | None = None
+    conda_env: str | None = None
+    python: Path | None = None
+    timeout_seconds: float = 30.0
+    bf16_gemm: bool = False
+
+    def to_payload(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "type": self.probe_type,
+            "cann_setup": str(self.cann_setup) if self.cann_setup is not None else None,
+            "conda_sh": str(self.conda_sh) if self.conda_sh is not None else None,
+            "conda_env": self.conda_env,
+            "python": str(self.python) if self.python is not None else None,
+            "timeout_seconds": float(self.timeout_seconds),
+            "bf16_gemm": self.bf16_gemm,
+        }
+
+    @classmethod
+    def from_json_file(cls, path: Path) -> "ProbeConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(
+            enabled=bool(raw.get("enabled", False)),
+            probe_type=str(raw.get("type") or "torch-npu"),
+            cann_setup=Path(raw["cann_setup"]) if raw.get("cann_setup") else None,
+            conda_sh=Path(raw["conda_sh"]) if raw.get("conda_sh") else None,
+            conda_env=raw.get("conda_env"),
+            python=Path(raw["python"]) if raw.get("python") else None,
+            timeout_seconds=float(raw.get("timeout_seconds", 30.0)),
+            bf16_gemm=bool(raw.get("bf16_gemm", False)),
+        )
+
+
+def _parse_probe_table(raw_table, field_prefix: str, *, require_complete: bool = True) -> dict:
+    if not isinstance(raw_table, dict):
+        raise ConfigError(field_prefix, "must be a table")
+    _check_unknown_keys(raw_table, PROBE_ALLOWED_KEYS, field_prefix)
+    parsed: dict = {}
+    if "enabled" in raw_table:
+        val = raw_table["enabled"]
+        if type(val) is not bool:
+            raise ConfigError(f"{field_prefix}.enabled", "must be a boolean")
+        parsed["enabled"] = val
+    if "type" in raw_table:
+        val = _string(raw_table, "type", f"{field_prefix}.type")
+        if val not in PROBE_TYPES:
+            raise ConfigError(
+                f"{field_prefix}.type",
+                f"must be one of {', '.join(PROBE_TYPES)}",
+            )
+        parsed["type"] = val
+    if "cann_setup" in raw_table and raw_table["cann_setup"] is not None:
+        parsed["cann_setup"] = _canonical_file(raw_table["cann_setup"], f"{field_prefix}.cann_setup")
+    if "conda_sh" in raw_table and raw_table["conda_sh"] is not None:
+        parsed["conda_sh"] = _canonical_file(raw_table["conda_sh"], f"{field_prefix}.conda_sh")
+    if "conda_env" in raw_table and raw_table["conda_env"] is not None:
+        parsed["conda_env"] = _string(raw_table, "conda_env", f"{field_prefix}.conda_env")
+    if "python" in raw_table and raw_table["python"] is not None:
+        parsed["python"] = _probe_python_path(raw_table["python"], f"{field_prefix}.python")
+    if "timeout_seconds" in raw_table:
+        val = raw_table["timeout_seconds"]
+        if (
+            type(val) is bool
+            or not isinstance(val, (int, float))
+            or not math.isfinite(float(val))
+            or float(val) < 1.0
+            or float(val) > 300.0
+        ):
+            raise ConfigError(
+                f"{field_prefix}.timeout_seconds",
+                "must be a finite number between 1 and 300",
+            )
+        parsed["timeout_seconds"] = float(val)
+    if "bf16_gemm" in raw_table:
+        val = raw_table["bf16_gemm"]
+        if type(val) is not bool:
+            raise ConfigError(f"{field_prefix}.bf16_gemm", "must be a boolean")
+        parsed["bf16_gemm"] = val
+    if require_complete:
+        _build_probe_config(parsed, field_prefix)
+    return parsed
+
+
+def _build_probe_config(merged: dict, field_prefix: str) -> ProbeConfig:
+    enabled = bool(merged.get("enabled", False))
+    probe_type = str(merged.get("type", "torch-npu"))
+    cann_setup = merged.get("cann_setup")
+    conda_sh = merged.get("conda_sh")
+    conda_env = merged.get("conda_env")
+    python = merged.get("python")
+    timeout_seconds = float(merged.get("timeout_seconds", 30.0))
+    bf16_gemm = bool(merged.get("bf16_gemm", False))
+    if conda_sh is not None and not conda_env:
+        raise ConfigError(f"{field_prefix}.conda_env", "conda_env is required when conda_sh is set")
+    if enabled:
+        if python is None:
+            raise ConfigError(f"{field_prefix}.python", "missing required field when probe is enabled")
+        if probe_type == "torch-npu" and cann_setup is None:
+            raise ConfigError(
+                f"{field_prefix}.cann_setup",
+                "missing required field when torch-npu probe is enabled",
+            )
+    return ProbeConfig(
+        enabled=enabled,
+        probe_type=probe_type,
+        cann_setup=cann_setup,
+        conda_sh=conda_sh,
+        conda_env=conda_env,
+        python=python,
+        timeout_seconds=timeout_seconds,
+        bf16_gemm=bf16_gemm,
+    )
+
+
 class Adapter:
     """One executable adapter and the environment file it is allowed to read."""
 
-    __slots__ = ("id", "env_file")
+    __slots__ = ("id", "env_file", "probe")
 
-    def __init__(self, identifier, env_file):
+    def __init__(self, identifier, env_file, probe=None):
         self.id = identifier
         self.env_file = env_file
+        self.probe = probe
 
     def __repr__(self):
         return f"Adapter({self.id!r})"
@@ -206,15 +355,16 @@ class Devices:
     holds. That is a policy choice, not a precondition for running at all.
     """
 
-    __slots__ = ("allowed", "default_device", "require_exclusive", "smi_command", "device_lock_root")
+    __slots__ = ("allowed", "default_device", "require_exclusive", "smi_command", "device_lock_root", "probe")
 
     def __init__(self, allowed, default_device, require_exclusive, smi_command,
-                 device_lock_root=None):
+                 device_lock_root=None, probe=None):
         self.allowed = allowed
         self.default_device = default_device
         self.require_exclusive = require_exclusive
         self.smi_command = smi_command
         self.device_lock_root = device_lock_root
+        self.probe = probe if probe is not None else ProbeConfig(enabled=False)
 
     def permits(self, device_id):
         """Whether this configuration allows one device id."""
@@ -265,6 +415,13 @@ class Config:
             return self.adapters[adapter_id]
         except KeyError:
             raise ConfigError(f"adapters.{adapter_id}", "unknown adapter") from None
+
+    def effective_probe(self, adapter_id: str | None = None) -> ProbeConfig:
+        if adapter_id is not None:
+            ad = self.adapter(adapter_id)
+            if ad.probe is not None:
+                return ad.probe
+        return self.devices.probe if self.devices.probe is not None else ProbeConfig(enabled=False)
 
     def __repr__(self):
         return (f"Config(path={str(self.path)!r}, digest={self.config_digest[:12]}, "
@@ -414,6 +571,7 @@ def from_mapping(raw, *, path=None):
     if not isinstance(adapters_raw, dict) or not adapters_raw:
         raise ConfigError("adapters", "must be a nonempty table")
     adapters = {}
+    adapter_probe_overrides = {}
     for adapter_id, body in adapters_raw.items():
         field = f"adapters.{adapter_id}"
         if not ID.fullmatch(adapter_id):
@@ -422,10 +580,14 @@ def from_mapping(raw, *, path=None):
             raise ConfigError(field, quarantine_reason(f"adapter {adapter_id!r}"))
         if not isinstance(body, dict):
             raise ConfigError(field, "must be a table")
-        _check_unknown_keys(body, ("env_file",), field)
+        _check_unknown_keys(body, ("env_file", "probe"), field)
         env_file = None
         if body.get("env_file") is not None:
             env_file = _canonical_file(body["env_file"], f"{field}.env_file")
+        if "probe" in body:
+            adapter_probe_overrides[adapter_id] = _parse_probe_table(
+                body["probe"], f"{field}.probe", require_complete=False
+            )
         adapters[adapter_id] = Adapter(adapter_id, env_file)
 
     # A workspace may name only adapters that have a machine entry. This is the
@@ -464,7 +626,7 @@ def from_mapping(raw, *, path=None):
     _check_unknown_keys(
         devices_raw,
         ("allowed_npu_devices", "authorized_npu_devices", "default_npu_device",
-         "require_exclusive_device", "smi_command", "device_lock_root"),
+         "require_exclusive_device", "smi_command", "device_lock_root", "probe"),
         "devices",
     )
     # "allowed" is an optional RESTRICTION. Absent, empty, or explicitly null
@@ -514,7 +676,40 @@ def from_mapping(raw, *, path=None):
             "devices.device_lock_root",
             must_exist=False,
         )
-    devices = Devices(allowed, default_device, exclusive_raw, smi, device_lock_root=device_lock_root)
+    device_probe_dict = {}
+    if "probe" in devices_raw:
+        device_probe_dict = _parse_probe_table(devices_raw["probe"], "devices.probe", require_complete=True)
+    devices_probe = _build_probe_config(device_probe_dict, "devices.probe")
+    devices = Devices(
+        allowed,
+        default_device,
+        exclusive_raw,
+        smi,
+        device_lock_root=device_lock_root,
+        probe=devices_probe,
+    )
+
+    for adapter_id, ad in adapters.items():
+        if adapter_id in adapter_probe_overrides or devices_probe.enabled:
+            merged = dict(device_probe_dict)
+            merged.update(adapter_probe_overrides.get(adapter_id, {}))
+            ad.probe = _build_probe_config(merged, f"adapters.{adapter_id}.probe")
+
+    def _adapter_payload(ad):
+        item = {"env_file": str(ad.env_file) if ad.env_file else None}
+        eff_probe = ad.probe if ad.probe is not None else devices.probe
+        if eff_probe is not None and eff_probe.enabled:
+            item["probe"] = eff_probe.to_payload()
+        return item
+
+    devices_payload = {
+        "allowed": sorted(devices.allowed) if devices.allowed else None,
+        "default": devices.default_device,
+        "require_exclusive": devices.require_exclusive,
+        "smi_command": devices.smi_command,
+    }
+    if devices.probe is not None and devices.probe.enabled:
+        devices_payload["probe"] = devices.probe.to_payload()
 
     def _workspace_payload(ws):
         item = {
@@ -531,14 +726,10 @@ def from_mapping(raw, *, path=None):
     payload = {
         "schema_version": schema_version,
         "workspaces": {key: _workspace_payload(ws) for key, ws in workspaces.items()},
-        "adapters": {key: {"env_file": str(ad.env_file) if ad.env_file else None}
-                     for key, ad in adapters.items()},
+        "adapters": {key: _adapter_payload(ad) for key, ad in adapters.items()},
         "worker": {"backend": worker.backend, "max_concurrent": worker.max_concurrent,
                    "python": str(worker.python), "start_timeout_seconds": worker.timeout_start_seconds},
-        "devices": {"allowed": sorted(devices.allowed) if devices.allowed else None,
-                    "default": devices.default_device,
-                    "require_exclusive": devices.require_exclusive,
-                    "smi_command": devices.smi_command},
+        "devices": devices_payload,
     }
     # state_root/evidence_root/lock_root are deliberately OUTSIDE the digest.
     # They select where evidence is stored, not what a gate executes, so moving

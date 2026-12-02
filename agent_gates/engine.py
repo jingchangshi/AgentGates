@@ -2,11 +2,13 @@
 from __future__ import annotations
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import sys
-from . import dynamic_target
+import time
+from . import device_probe, dynamic_target
 from .evaluator import evaluate
 from .docker_quarantine import is_quarantined_recipe, quarantine_reason
 from .evidence import EvidenceStore, aggregate
@@ -218,7 +220,7 @@ def environment(manifest: Manifest, env_file: Path | None = None, device_id: str
     # engine never took, so every run starts from "no lease was published".
     # The target/candidate pair follows the same rule: it is published only to a
     # recipe that declares it, never inherited from the launching shell.
-    for name in (*LEASE_ENVIRONMENT, *dynamic_target.REQUEST_ENVIRONMENT):
+    for name in (*LEASE_ENVIRONMENT, *dynamic_target.REQUEST_ENVIRONMENT, *device_probe.ACTIVE_PROBE_ENV_KEYS):
         env.pop(name, None)
     exclusive_variable = EXCLUSIVE_VARIABLE.get(manifest.id)
     if exclusive_variable is not None:
@@ -571,7 +573,9 @@ class Engine:
     def run(self, adapter, source, selected, *, env_file=None, device_id=None,
             require_exclusive_device=False, target=None, candidate=None,
             expected_source: dict | None = None,
-            expected_candidate: dict | None = None):
+            expected_candidate: dict | None = None,
+            probe_config=None,
+            deadline_epoch: float | None = None):
         """Execute one route and publish its signed receipt.
 
         A queued request (`submit` -> worker) passes the source and candidate
@@ -697,7 +701,8 @@ class Engine:
                         continue
                     try:
                         self._gate(manifest, source, recipe, gate, receipt, env, directory, lease_fds,
-                                   windows.get(gate_id), device_root)
+                                   windows.get(gate_id), device_root,
+                                   probe_config=probe_config, deadline_epoch=deadline_epoch)
                     except KeyboardInterrupt:
                         gate.update(status="FAIL", failures=["INTERRUPTED"])
                         break
@@ -761,7 +766,8 @@ class Engine:
         return {**receipt, "receiptPath": str(path)}
 
     def _gate(self, manifest, source, recipe, gate, receipt, env, directory, lease_fds,
-              window_recipe=None, device_root=None):
+              window_recipe=None, device_root=None, *, probe_config=None,
+              deadline_epoch: float | None = None):
         manifest.validate_files()
         request = receipt.get("dynamicTarget")
         bound = request if isinstance(request, dict) else None
@@ -817,6 +823,46 @@ class Engine:
         inputs = artifact_inputs(source, manifest, env)
         gate["artifactInputs"] = list(inputs.values())
         recipe_env = dynamic_target.apply_environment(env, recipe, bound)
+        probe_enabled = bool(
+            probe_config is not None
+            and getattr(probe_config, "enabled", False)
+            and recipe.uses_device
+            and "authorizedDeviceId" in receipt
+        )
+        probe_dir = directory / gate["gateId"] / "probe"
+        if probe_enabled and window_recipe is None:
+            dev_id = receipt["authorizedDeviceId"]
+            dev_root = device_root if device_root is not None else self._device_root()
+            lease_res = f"npu:{dev_id}"
+            lease_file = str(lock_path(lease_res, dev_root))
+            rem = (
+                max(0.0, float(deadline_epoch) - time.time())
+                if deadline_epoch is not None
+                else None
+            )
+            probe_res = device_probe.run_active_probe(
+                dev_id,
+                probe_config=probe_config,
+                lease_info={
+                    "resource": lease_res,
+                    "path": lease_file,
+                    "reusedForGate": True,
+                    "heldAcrossGate": True,
+                },
+                remaining_deadline=rem,
+                artifacts_dir=probe_dir,
+            )
+            gate["activeDeviceProbe"] = probe_res
+            receipt["activeDeviceProbe"] = probe_res
+            if probe_res.get("status") != "PASS":
+                cause = probe_res.get("failureClassification") or "device_unavailable"
+                gate.update(
+                    status="BLOCKED_ENV",
+                    failures=[f"ACTIVE_PROBE_FAILED: {cause}"],
+                    configReason=str(probe_res.get("error") or f"active device probe failed ({cause})")[:REASON_LIMIT],
+                )
+                return
+
         lease = None
         if window_recipe is not None:
             # The recipe opens the lease itself, so it is given the exact file the
@@ -829,10 +875,31 @@ class Engine:
             recipe_env.update({DEVICE_LEASE_PATH: lease["path"],
                                DEVICE_LEASE_RESOURCE: lease["resource"],
                                DEVICE_LEASE_WAIT: repr(float(window_recipe.device_window))})
+            if probe_enabled:
+                probe_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                cfg_file = probe_dir / "probe_config.json"
+                cfg_file.write_text(
+                    json.dumps(probe_config.to_payload(), sort_keys=True),
+                    encoding="utf-8",
+                )
+                os.chmod(cfg_file, 0o600)
+                recipe_env[device_probe.ACTIVE_PROBE_CONFIG_PATH_ENV] = str(cfg_file)
+                recipe_env[device_probe.ACTIVE_PROBE_ARTIFACT_DIR_ENV] = str(probe_dir)
+                if deadline_epoch is not None:
+                    recipe_env[device_probe.ACTIVE_PROBE_DEADLINE_ENV] = repr(float(deadline_epoch))
         process = execute(recipe.argv, cwd=recipe.cwd, env=recipe_env, timeout=recipe.timeout,
                           log_dir=directory / gate["gateId"] / "recipe", lease_fds=lease_fds)
         gate["process"] = process
         gate.update(evaluate(process, gate["checks"]))
+        if probe_enabled and window_recipe is not None:
+            probe_result_file = probe_dir / "probe_result.json"
+            if probe_result_file.is_file():
+                try:
+                    probe_res = strict_json(probe_result_file.read_text(encoding="utf-8"))
+                    gate["activeDeviceProbe"] = probe_res
+                    receipt["activeDeviceProbe"] = probe_res
+                except (OSError, ValueError):
+                    pass
         if type(process.get("exitCode")) is int and process["exitCode"] in recipe.blocked_exit_codes \
                 and not process.get("timedOut") and not process.get("interrupted"):
             # The Adapter uses a dedicated exit code for "the environment is not
@@ -890,6 +957,13 @@ class Engine:
                 else:
                     gate["deviceWindow"] = window
                     receipt.setdefault("deviceLeaseWindows", []).append({"gateId": gate["gateId"], **window})
+        if probe_enabled and gate["status"] == "PASS":
+            active_probe = gate.get("activeDeviceProbe")
+            if not isinstance(active_probe, dict) or active_probe.get("status") != "PASS":
+                gate.update(
+                    status="BLOCKED_ENV",
+                    failures=gate["failures"] + ["ACTIVE_PROBE_MISSING"],
+                )
         gate["sourceAfter"] = snapshot(source)
         if gate["sourceAfter"] != gate["sourceBefore"]:
             gate.update(status="STALE", failures=gate["failures"] + ["SOURCE_IDENTITY_CHANGED"])

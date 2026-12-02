@@ -54,6 +54,14 @@ _HEALTH_STATUS = re.compile(
 )
 
 
+_WCHAN_MARKERS = ("devdrv", "ascend", "npu", "hisi", "drv")
+
+
+def wchan_supports_driver_wait(wchan: object) -> bool:
+    text = str(wchan or "").strip().lower()
+    return bool(text) and any(marker in text for marker in _WCHAN_MARKERS)
+
+
 class DeviceRuntimeError(RuntimeError):
     """Raised when a device window, health probe, or cleanup refuses a run."""
 
@@ -67,6 +75,7 @@ class DeviceRuntimeError(RuntimeError):
         occupancy: str | None = None,
         completed=None,
         completed_returncode: int | None = None,
+        failover_cause: str | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
@@ -77,6 +86,7 @@ class DeviceRuntimeError(RuntimeError):
             if completed_returncode is not None
             else getattr(completed, "returncode", None)
         )
+        self.failover_cause = failover_cause
 
 
 def utc_timestamp() -> str:
@@ -433,6 +443,10 @@ def open_device_window(
     occupancy_fn: Callable[[str], str] | None = None,
     occupancy_details_fn: Callable[[str], tuple[str, list[dict[str, str]], int]] | None = None,
     read_quarantine_fn: Callable[[str | Path], dict | None] | None = None,
+    probe_config=None,
+    probe_artifacts_dir: str | Path | None = None,
+    remaining_deadline: float | None = None,
+    device_model: str | None = None,
     error_cls: type[Exception] = DeviceRuntimeError,
     time_mod=None,
 ):
@@ -523,6 +537,56 @@ def open_device_window(
                     category="occupancy",
                     occupancy=occ,
                 )
+
+        active_probe_result: dict | None = None
+        resolved_probe_cfg = probe_config
+        if resolved_probe_cfg is None:
+            cfg_path = os.environ.get("AGENT_GATES_ACTIVE_PROBE_CONFIG_PATH", "").strip()
+            if cfg_path:
+                from .config import ProbeConfig
+
+                resolved_probe_cfg = ProbeConfig.from_json_file(Path(cfg_path))
+        if resolved_probe_cfg is not None and getattr(resolved_probe_cfg, "enabled", False):
+            from . import device_probe
+
+            art_dir = probe_artifacts_dir or (
+                os.environ.get("AGENT_GATES_ACTIVE_PROBE_ARTIFACT_DIR", "").strip() or None
+            )
+            rem = remaining_deadline
+            if rem is None:
+                dl_raw = os.environ.get("AGENT_GATES_DEADLINE_EPOCH", "").strip()
+                if dl_raw:
+                    try:
+                        rem = max(0.0, float(dl_raw) - time.time())
+                    except ValueError:
+                        rem = None
+            active_probe_result = device_probe.run_active_probe(
+                device,
+                probe_config=resolved_probe_cfg,
+                lease_info={
+                    "resource": lease_resource,
+                    "path": lease_path,
+                    "fd": fd,
+                    "reusedForGate": True,
+                    "heldAcrossGate": True,
+                },
+                remaining_deadline=rem,
+                artifacts_dir=art_dir,
+                device_model=device_model,
+            )
+            if active_probe_result.get("status") != "PASS":
+                cleanup_info = active_probe_result.get("cleanup") or {}
+                q_written = bool(cleanup_info.get("quarantineWritten"))
+                cause = active_probe_result.get("failureClassification") or "device_unavailable"
+                err = error_cls(
+                    active_probe_result.get("error") or f"active device probe failed ({cause})",
+                    category="infra",
+                    occupancy="quarantined" if q_written else occ,
+                    failover_cause=cause,
+                )
+                err.active_probe_result = active_probe_result
+                raise err
+
         work_started = clock.monotonic()
 
         def finalize_window() -> tuple[str, dict]:
@@ -538,6 +602,9 @@ def open_device_window(
             }
             if warmup_seconds is not None:
                 win["warmupSeconds"] = round(float(warmup_seconds), 3)
+            if active_probe_result is not None:
+                win["activeProbeSeconds"] = active_probe_result.get("elapsedSeconds")
+                win["activeDeviceProbe"] = active_probe_result
             if occupancy_policy != "exclusive":
                 win["occupancyPolicy"] = occupancy_policy
                 win["externalProcessCount"] = len(ext_procs)
@@ -668,22 +735,32 @@ def bounded_smi_command(
     return result
 
 
-def npu_id_from_mapping(text: str, device: str) -> tuple[int | None, str | None]:
-    matches: list[int] = []
+def npu_mapping_from_output(text: str, device: str) -> tuple[int | None, str | None, str | None]:
+    """Parse `npu-smi info -m` into `(npu_id, device_model, error)` for a physical card."""
+    matches: list[tuple[int, str | None]] = []
+    target = int(device)
     for line in text.splitlines():
         fields = line.split()
         if len(fields) >= 4 and all(field.isdigit() for field in fields[:4]):
-            if int(fields[3]) == int(device):
-                matches.append(int(fields[0]))
+            if int(fields[3]) == target:
+                model = " ".join(fields[4:]).strip() or None
+                matches.append((int(fields[0]), model))
         elif len(fields) >= 3 and all(field.isdigit() for field in fields[:3]):
-            if int(fields[2]) == int(device):
-                matches.append(int(fields[0]))
-    unique = sorted(set(matches))
-    if not unique:
-        return None, f"no Ascend NPU mapped for device index {device} in `npu-smi info -m`"
-    if len(unique) > 1:
-        return None, f"physical device {device} is claimed by multiple npu-smi NPU IDs {unique}"
-    return unique[0], None
+            if int(fields[2]) == target:
+                model = " ".join(fields[3:]).strip() or None
+                matches.append((int(fields[0]), model))
+    unique_ids = sorted({npu_id for npu_id, _ in matches})
+    if not unique_ids:
+        return None, None, f"no Ascend NPU mapped for device index {device} in `npu-smi info -m`"
+    if len(unique_ids) > 1:
+        return None, None, f"physical device {device} is claimed by multiple npu-smi NPU IDs {unique_ids}"
+    models = [model for _, model in matches if model]
+    return unique_ids[0], (models[0] if models else None), None
+
+
+def npu_id_from_mapping(text: str, device: str) -> tuple[int | None, str | None]:
+    npu_id, _model, error = npu_mapping_from_output(text, device)
+    return npu_id, error
 
 
 def probe_npu_mapping(
@@ -705,6 +782,7 @@ def probe_npu_mapping(
         "wchan": result["wchan"],
         "returncode": result["returncode"],
         "npuId": None,
+        "deviceModel": None,
     }
     if result["error"] is not None or result["timedOut"] or result["unreaped"]:
         return {
@@ -722,13 +800,14 @@ def probe_npu_mapping(
             "error": f"mapping probe exited {result['returncode']}",
             "stderrTail": (result["stderr"] or result["stdout"] or "")[-500:],
         }
-    npu_id, error = npu_id_from_mapping(result["stdout"], device)
+    npu_id, device_model, error = npu_mapping_from_output(result["stdout"], device)
     missing = bool(npu_id is None and error and error.startswith("no Ascend NPU mapped"))
     return {
         **base,
         "ok": npu_id is not None,
         "missing": missing,
         "npuId": npu_id,
+        "deviceModel": device_model,
         "error": error,
     }
 

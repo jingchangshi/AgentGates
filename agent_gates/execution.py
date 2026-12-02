@@ -278,7 +278,12 @@ class ExecutionManager:
 
     # ── submit (D1) ─────────────────────────────────────────────────────────
 
-    def submit(self, request: api.ExecutionRequest) -> api.ExecutionStatus:
+    def submit(
+        self,
+        request: api.ExecutionRequest,
+        *,
+        deadline_epoch: float | None = None,
+    ) -> api.ExecutionStatus:
         """Persist a request, start a worker, and return immediately.
 
         Order matters: the request is durable before the unit starts, so a
@@ -403,6 +408,8 @@ class ExecutionManager:
                 "config_digest": self.config.config_digest,
                 "submitted_at": time.time(),
             }
+            if deadline_epoch is not None:
+                record["deadline_epoch"] = float(deadline_epoch)
             status = {
                 "format": 1,
                 "executionId": execution_id,

@@ -10,6 +10,7 @@ from .registry import Registry
 from . import dynamic_target
 from .api_types import APIError, ExecutionRequest, VerificationRequirement, jsonable
 from .config import ConfigError, DEFAULT_CONFIG_PATH, load as load_config
+from .device_probe import probe_devices
 from .docker_quarantine import QUARANTINED_ADAPTERS, QUARANTINED_GATES
 from .execution import ExecutionManager
 from .failover import parse_device_pool_arg, run_pool
@@ -22,7 +23,7 @@ def parser():
     subcommands = root.add_subparsers(dest="command", required=True)
     for name in ("list", "doctor", "run", "report", "verify",
                  "submit", "status", "wait", "cancel", "verify-requirements",
-                 "run-pool"):
+                 "run-pool", "probe-devices"):
         command = subcommands.add_parser(name)
         command.add_argument("--json", action="store_true", help="print structured JSON")
         command.add_argument("--evidence-root", type=Path, help="local private evidence directory")
@@ -82,6 +83,16 @@ def parser():
             command.add_argument("--candidate")
             command.add_argument("--source", type=str, help="optional linked worktree source root")
             command.add_argument("--verify-requirements", action="store_true")
+        if name == "probe-devices":
+            command.add_argument("--workspace", required=True)
+            command.add_argument("--adapter")
+            command.add_argument("--device-pool", help="comma-separated authorized NPU device IDs")
+            command.add_argument(
+                "--active",
+                action="store_true",
+                help="acquire device lease and run L1 active compute probe",
+            )
+            command.add_argument("--timeout", type=float, help="override probe timeout in seconds")
     return root
 
 
@@ -99,6 +110,21 @@ def _configured_device_lock_root() -> Path | None:
     return cfg.devices.device_lock_root
 
 
+def _configured_probe_config(adapter_id: str):
+    explicit_cfg = (os.environ.get("AGENT_GATES_CONFIG") or "").strip()
+    cfg_path = Path(explicit_cfg) if explicit_cfg else DEFAULT_CONFIG_PATH
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = load_config(cfg_path)
+    except ConfigError:
+        return None
+    try:
+        return cfg.effective_probe(adapter_id)
+    except ConfigError:
+        return None
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     registry = Registry()
@@ -106,7 +132,15 @@ def main(argv=None):
     # Asynchronous verbs resolve machine parameters from the local
     # configuration and delegate to the worker; they must not construct an
     # Engine, which would run gates in this process.
-    if args.command in {"submit", "status", "wait", "cancel", "verify-requirements", "run-pool"}:
+    if args.command in {
+        "submit",
+        "status",
+        "wait",
+        "cancel",
+        "verify-requirements",
+        "run-pool",
+        "probe-devices",
+    }:
         return _async_command(args)
     configured_dev_lock = _configured_device_lock_root()
     had_dev_lock_env = DEVICE_LOCK_ROOT_ENV in os.environ
@@ -143,7 +177,13 @@ def main(argv=None):
                     if g not in QUARANTINED_GATES.get(args.adapter, ())
                 ]
                 selected = (host_only if host_only else all_gates) if args.all else args.gate
-                result = engine.run(args.adapter, args.source, selected, **options)
+                result = engine.run(
+                    args.adapter,
+                    args.source,
+                    selected,
+                    probe_config=_configured_probe_config(args.adapter),
+                    **options,
+                )
         else:
             run_id = args.run_id or store.latest()
             verified = store.verify(run_id, registry=registry)
@@ -260,6 +300,26 @@ def _async_command(args):
                 verify=args.verify_requirements,
             )
             return _emit(result, args, status_ok=(result["status"] == "PASS"))
+        if args.command == "probe-devices":
+            pool = parse_device_pool_arg(args.device_pool)
+            result = probe_devices(
+                config=manager.config,
+                workspace_id=args.workspace,
+                adapter_id=args.adapter,
+                device_pool=pool,
+                active=bool(args.active),
+                timeout=args.timeout,
+            )
+            if args.json:
+                return _emit(result, args, status_ok=(result["status"] == "PASS"))
+            print(f"{result['status']}  mode={result['mode']}  workspace={result['workspace']}")
+            for item in result["devices"]:
+                print(
+                    f"  npu:{item['deviceId']}: {item['status']} "
+                    f"({item.get('classification') or 'ok'})"
+                    + (f" - {item['error']}" if item.get("error") else "")
+                )
+            return 0 if result["status"] == "PASS" else 1
         requirement = VerificationRequirement(workspace=args.workspace, adapter=args.adapter,
                                               required_gates=args.gate, run_id=args.run_id,
                                               target=args.target, candidate=args.candidate,
