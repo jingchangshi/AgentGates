@@ -33,7 +33,7 @@ import zipfile
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-from agent_gates import adapter_runtime, locking
+from agent_gates import adapter_runtime, device_runtime, locking
 
 PROG = "tilefoundry-npu-gate"
 ADAPTER_DIR = Path(__file__).resolve().parent.parent
@@ -859,7 +859,7 @@ ERROR_CATEGORIES = (
 )
 
 
-class BridgeError(RuntimeError):
+class BridgeError(device_runtime.DeviceRuntimeError):
     EXIT = adapter_runtime.BLOCKED_ENV
 
     def __init__(
@@ -869,9 +869,11 @@ class BridgeError(RuntimeError):
         category: str = "environment",
         occupancy: str | None = None,
     ) -> None:
-        super().__init__(message)
-        self.category = category if category in ERROR_CATEGORIES else "infra"
-        self.occupancy = occupancy
+        super().__init__(
+            message,
+            category=category if category in ERROR_CATEGORIES else "infra",
+            occupancy=occupancy,
+        )
 
 
 class _Deadline:
@@ -2455,39 +2457,24 @@ def _cpu_observations(succeeded: bool, collected: int, passed: int, failed: int,
 
 
 def _device_occupancy(device: str) -> str:
-    try:
-        processes, _ = adapter_runtime.processes_on(int(device))
-    except adapter_runtime.BlockedEnv as exc:
-        if exclusive_requested():
-            raise BridgeError(str(exc)) from exc
-        return "unknown"
-    return "free" if not processes else f"shared({len(processes)})"
+    return device_runtime.device_occupancy(
+        device, exclusive=exclusive_requested(), error_cls=BridgeError
+    )
 
 
 def _device_occupancy_details(device: str) -> tuple[str, list[dict[str, str]], int]:
-    try:
-        processes, _ = adapter_runtime.processes_on(int(device))
-    except adapter_runtime.BlockedEnv as exc:
-        if exclusive_requested():
-            raise BridgeError(str(exc), category="occupancy", occupancy="unknown") from exc
-        return "unknown", [], 0
-    occ = "free" if not processes else f"shared({len(processes)})"
-    total_mem_mb = 0
-    for row in processes:
-        try:
-            total_mem_mb += int(row.get("memoryMb") or 0)
-        except (TypeError, ValueError):
-            pass
-    return occ, processes, total_mem_mb
+    return device_runtime.device_occupancy_details(
+        device, exclusive=exclusive_requested(), error_cls=BridgeError
+    )
 
 
-OCCUPANCY_POLICIES = frozenset({"exclusive", "shared_quiet"})
-SHARED_MAX_EXT_PROCS_DEFAULT = 6
-SHARED_MAX_HBM_MB_DEFAULT = 16384
+OCCUPANCY_POLICIES = device_runtime.OCCUPANCY_POLICIES
+SHARED_MAX_EXT_PROCS_DEFAULT = device_runtime.SHARED_MAX_EXT_PROCS_DEFAULT
+SHARED_MAX_HBM_MB_DEFAULT = device_runtime.SHARED_MAX_HBM_MB_DEFAULT
 
 
 def _quarantine_path(lease_path: str | Path) -> Path:
-    return Path(f"{lease_path}{QUARANTINE_SUFFIX}")
+    return device_runtime.quarantine_path(lease_path, suffix=QUARANTINE_SUFFIX)
 
 
 def _l4_idle_preflight(
@@ -2559,139 +2546,17 @@ def _l4_idle_preflight(
 
 
 def _process_identity(pid: int) -> dict | None:
-    """Snapshot a process identity that stays meaningful across pid reuse."""
-    stat = _read_proc_stat(pid)
-    if stat is None or stat["state"] == "Z":
-        return None
-    return {
-        "pid": int(pid),
-        "startTime": int(stat["startTime"]),
-        "state": stat["state"],
-        "comm": _read_proc_comm(pid),
-    }
+    return device_runtime.process_identity(pid)
 
 
 def _identity_status(identity: object) -> str:
-    """Return alive/gone/unknown for a recorded process identity."""
-    if not isinstance(identity, dict):
-        return "unknown"
-    pid = identity.get("pid")
-    started = identity.get("startTime")
-    if not isinstance(pid, int) or not isinstance(started, int):
-        return "unknown"
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-    except (FileNotFoundError, ProcessLookupError):
-        return "gone"
-    except OSError:
-        return "unknown"
-    try:
-        fields = raw.rsplit(")", 1)[1].split()
-        state, start_time = fields[0], int(fields[19])
-    except (IndexError, ValueError):
-        return "unknown"
-    if state == "Z":
-        return "gone"
-    if start_time != started:
-        # The pid now belongs to an unrelated process; the recorded one exited.
-        return "gone"
-    return "alive"
+    return device_runtime.identity_status(identity)
 
 
 def _read_quarantine(lease_path: str | Path) -> dict | None:
-    """Check the per-card quarantine marker and clear it once every identity is gone."""
-    path = _quarantine_path(lease_path)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, ProcessLookupError):
-        return None
-    except OSError as exc:
-        return {
-            "path": str(path),
-            "blocked": True,
-            "reason": f"quarantine marker is unreadable: {exc}",
-            "processes": [],
-            "alive": [],
-            "unknown": [],
-        }
-    try:
-        payload = json.loads(raw)
-    except ValueError as exc:
-        return {
-            "path": str(path),
-            "blocked": True,
-            "reason": f"quarantine marker is not valid JSON: {exc}",
-            "processes": [],
-            "alive": [],
-            "unknown": [],
-        }
-    if not isinstance(payload, dict) or payload.get("schema") != QUARANTINE_SCHEMA:
-        return {
-            "path": str(path),
-            "blocked": True,
-            "reason": "quarantine marker has an unexpected schema",
-            "processes": [],
-            "alive": [],
-            "unknown": [],
-        }
-    processes = payload.get("processes")
-    if not isinstance(processes, list) or not processes:
-        # Without a process identity no successor can confirm that the residue
-        # exited, so this stays blocked rather than guessing.
-        return {
-            "path": str(path),
-            "blocked": True,
-            "reason": "quarantine marker records no process identity",
-            "payload": payload,
-            "processes": [],
-            "alive": [],
-            "unknown": [],
-        }
-    alive: list[dict] = []
-    unknown: list[dict] = []
-    for item in processes:
-        status = _identity_status(item)
-        if status == "alive":
-            alive.append(item)
-        elif status == "unknown":
-            unknown.append(item)
-    if alive or unknown:
-        return {
-            "path": str(path),
-            "blocked": True,
-            "reason": payload.get("reason") or "an earlier run left device processes",
-            "payload": payload,
-            "processes": processes,
-            "alive": alive,
-            "unknown": unknown,
-        }
-    removed = True
-    try:
-        path.unlink()
-    except (FileNotFoundError, ProcessLookupError):
-        pass
-    except OSError as exc:
-        removed = False
-        return {
-            "path": str(path),
-            "blocked": True,
-            "reason": f"quarantine marker became unreadable while clearing: {exc}",
-            "payload": payload,
-            "processes": processes,
-            "alive": [],
-            "unknown": [],
-            "removed": removed,
-        }
-    return {
-        "path": str(path),
-        "blocked": False,
-        "cleared": True,
-        "removed": removed,
-        "payload": payload,
-        "processes": processes,
-        "alive": [],
-        "unknown": [],
-    }
+    return device_runtime.read_quarantine(
+        lease_path, suffix=QUARANTINE_SUFFIX, schema=QUARANTINE_SCHEMA
+    )
 
 
 def _quarantine_cleanup(
@@ -2704,105 +2569,22 @@ def _quarantine_cleanup(
     phase: str | None,
     reason: str,
 ) -> dict:
-    """Persist surviving device work before the lease is released.
-
-    A successor must not reuse the same physical card while these identities
-    are still alive or cannot be inspected. The marker is per-card because the
-    lease path is per-card.
-    """
-    if not lease_path:
-        return {"written": False, "skipped": "no device lease path in this run"}
-    candidates: list[dict] = [
-        item for item in (cleanup.get("survivingProcesses") or [])
-        if isinstance(item, dict)
-    ]
-    known_pids = {item.get("pid") for item in candidates}
-    for pid in cleanup.get("surviving") or []:
-        if not isinstance(pid, int) or pid in known_pids:
-            continue
-        identity = _process_identity(pid)
-        if identity is not None:
-            candidates.append(identity)
-    identities: list[dict] = []
-    for item in candidates:
-        status = _identity_status(item)
-        if status in {"alive", "unknown"}:
-            entry = dict(item)
-            entry["status"] = status
-            identities.append(entry)
-    path = _quarantine_path(lease_path)
-    if not identities:
-        # Every survivor observed during cleanup is confirmed exited.
-        cleanup["surviving"] = []
-        return {"path": str(path), "written": False, "cleared": True, "processes": []}
-    payload = {
-        "schema": QUARANTINE_SCHEMA,
-        "resource": resource,
-        "device": device,
-        "leasePath": str(lease_path),
-        "token": token,
-        "phase": phase,
-        "reason": reason,
-        "recordedAt": _timestamp(),
-        "processes": identities,
-        "cleanup": {
-            "pids": cleanup.get("pids"),
-            "sigterm": cleanup.get("sigterm"),
-            "sigkill": cleanup.get("sigkill"),
-            "seconds": cleanup.get("seconds"),
-        },
-    }
-    record = {
-        "path": str(path),
-        "written": False,
-        "schema": QUARANTINE_SCHEMA,
-        "reason": reason,
-        "phase": phase,
-        "processes": identities,
-    }
-    shared = locking.is_shared_device_lock_root(path.parent)
-    tmp_path: str | None = None
-    try:
-        locking.ensure_lock_dir(path.parent, shared=shared)
-        fd, tmp_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o666 if shared else 0o600)
-        os.replace(tmp_path, path)
-        tmp_path = None
-        record["written"] = True
-    except OSError as exc:
-        record["writeError"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    return record
+    return device_runtime.quarantine_cleanup(
+        cleanup,
+        lease_path=lease_path,
+        resource=resource,
+        device=device,
+        token=token,
+        phase=phase,
+        reason=reason,
+        suffix=QUARANTINE_SUFFIX,
+        schema=QUARANTINE_SCHEMA,
+        process_identity_fn=_process_identity,
+    )
 
 
 def _quarantine_block_message(lease_resource: str, quarantine: dict) -> str:
-    unresolved = [
-        f"pid={item.get('pid')}({item.get('comm') or '?'},{item.get('status', 'unknown')})"
-        for item in (quarantine.get("alive") or []) + (quarantine.get("unknown") or [])
-    ]
-    raw_payload = quarantine.get("payload")
-    payload: dict = raw_payload if isinstance(raw_payload, dict) else {}
-    detail = f"reason={quarantine.get('reason')}"
-    if payload.get("phase"):
-        detail += f", phase={payload.get('phase')}"
-    if payload.get("recordedAt"):
-        detail += f", recordedAt={payload.get('recordedAt')}"
-    if unresolved:
-        detail += f", unresolved={', '.join(unresolved[:8])}"
-    return (
-        f"device lease {lease_resource} is quarantined by an earlier run "
-        f"({detail}); marker {quarantine.get('path')}"
-    )
+    return device_runtime.quarantine_block_message(lease_resource, quarantine)
 
 
 @contextmanager
@@ -2817,120 +2599,24 @@ def _open_device_window(
     max_hbm_mb: int = SHARED_MAX_HBM_MB_DEFAULT,
     enforce_proc_count: bool = True,
 ):
-    lease_path = os.environ.get("AGENT_GATES_DEVICE_LEASE_PATH", "").strip()
-    lease_resource = os.environ.get("AGENT_GATES_DEVICE_LEASE_RESOURCE", f"npu:{device}").strip()
-    if not lease_path:
-        raise BridgeError("AGENT_GATES_DEVICE_LEASE_PATH is required for windowed device runs")
-    if wait_seconds is None:
-        try:
-            wait_seconds = float(os.environ.get("AGENT_GATES_DEVICE_LEASE_WAIT_SECONDS", "60"))
-        except ValueError as exc:
-            raise BridgeError("invalid AGENT_GATES_DEVICE_LEASE_WAIT_SECONDS") from exc
-    wait_seconds = max(0.0, float(wait_seconds))
-
-    lease_file = Path(lease_path)
-    shared = locking.is_shared_device_lock_root(lease_file.parent)
-    fd = locking.open_lock_file(lease_file, shared=shared)
-    started = time.monotonic()
-    deadline = started + wait_seconds
-    try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BridgeError(
-                        f"device lease {lease_resource} did not open within {wait_seconds}s",
-                        category="occupancy",
-                        occupancy="unknown",
-                    ) from exc
-                time.sleep(min(0.05, remaining))
-
-        # The marker is written by the previous lease holder before it releases
-        # the flock. Checking it here, before occupancy and before any workload,
-        # keeps residue on this physical card from being reused by a successor.
-        quarantine = _read_quarantine(lease_path)
-        if quarantine is not None and quarantine.get("blocked"):
-            raise BridgeError(
-                _quarantine_block_message(lease_resource, quarantine),
-                category="occupancy",
-                occupancy="quarantined",
-            )
-
-        opened = time.monotonic()
-        window_started = _timestamp()
-        ext_procs: list[dict[str, str]] = []
-        ext_mem_mb = 0
-        if occupancy_policy == "shared_quiet":
-            occ, ext_procs, ext_mem_mb = _device_occupancy_details(device)
-        else:
-            occ = _device_occupancy(device)
-        probe_seconds = round(time.monotonic() - opened, 3)
-        if exclusive_requested():
-            if occ != "free":
-                raise BridgeError(
-                    f"device {lease_resource} is {occ} and TILEFOUNDRY_NPU_REQUIRE_EXCLUSIVE_DEVICE is set",
-                    category="occupancy",
-                    occupancy=occ,
-                )
-        elif occupancy_policy == "shared_quiet":
-            if require_idle:
-                if occ == "unknown":
-                    raise BridgeError(
-                        f"device {lease_resource} occupancy is unknown under shared_quiet",
-                        category="occupancy",
-                        occupancy="unknown",
-                    )
-                if ext_mem_mb > max_hbm_mb or (enforce_proc_count and len(ext_procs) > max_ext_procs):
-                    raise BridgeError(
-                        f"device {lease_resource} exceeds shared_quiet budget ({occ}, "
-                        f"{ext_mem_mb}MB; limit {max_ext_procs} procs / {max_hbm_mb}MB)",
-                        category="occupancy",
-                        occupancy=occ,
-                    )
-        elif require_idle:
-            if occ != "free":
-                raise BridgeError(
-                    f"device {lease_resource} is {occ} and requires an idle device",
-                    category="occupancy",
-                    occupancy=occ,
-                )
-        work_started = time.monotonic()
-
-        def finalize_window() -> tuple[str, dict]:
-            win = {
-                "resource": lease_resource,
-                "path": lease_path,
-                "startedAt": window_started,
-                "releasedAt": _timestamp(),
-                "waited": round(opened - started, 3),
-                "heldSeconds": round(time.monotonic() - work_started, 3),
-                "probeSeconds": probe_seconds,
-                "occupancy": occ,
-            }
-            if warmup_seconds is not None:
-                win["warmupSeconds"] = round(float(warmup_seconds), 3)
-            if occupancy_policy != "exclusive":
-                win["occupancyPolicy"] = occupancy_policy
-                win["externalProcessCount"] = len(ext_procs)
-                win["externalMemoryMb"] = ext_mem_mb
-            elif require_idle:
-                win["requiredIdle"] = True
-            if quarantine is not None:
-                win["quarantine"] = {
-                    "path": quarantine.get("path"),
-                    "cleared": bool(quarantine.get("cleared")),
-                    "removed": quarantine.get("removed"),
-                    "reason": quarantine.get("reason"),
-                    "processes": quarantine.get("processes") or [],
-                }
-            return occ, win
-
+    with device_runtime.open_device_window(
+        device,
+        warmup_seconds=warmup_seconds,
+        wait_seconds=wait_seconds,
+        require_idle=require_idle,
+        occupancy_policy=occupancy_policy,
+        max_ext_procs=max_ext_procs,
+        max_hbm_mb=max_hbm_mb,
+        enforce_proc_count=enforce_proc_count,
+        exclusive=exclusive_requested(),
+        exclusive_env_name="TILEFOUNDRY_NPU_REQUIRE_EXCLUSIVE_DEVICE",
+        occupancy_fn=_device_occupancy,
+        occupancy_details_fn=_device_occupancy_details,
+        read_quarantine_fn=_read_quarantine,
+        error_cls=BridgeError,
+        time_mod=time,
+    ) as finalize_window:
         yield finalize_window
-    finally:
-        os.close(fd)
 
 
 # Runtime health supervision. This is deliberately not another process
@@ -2942,534 +2628,66 @@ def _open_device_window(
 # log silence: a silent NPU kernel is left to the recipe deadline. An
 # unreclaimable token process is recorded in a per-card quarantine marker so the
 # next worker blocks before using that card.
-HEALTH_TOKEN_ENV = "AGENT_GATES_RUN_HEALTH_TOKEN"
-HEALTH_POLL_SECONDS = 0.5
-HEALTH_PROBE_INTERVAL_SECONDS = 2.0
-HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
-HEALTH_PROBE_FAILURE_LIMIT = 3
-HEALTH_FATAL_CONFIRMATIONS = 2
-HEALTH_EXTERNAL_CONFIRMATIONS = 2
+HEALTH_TOKEN_ENV = device_runtime.HEALTH_TOKEN_ENV
+HEALTH_POLL_SECONDS = device_runtime.HEALTH_POLL_SECONDS
+HEALTH_PROBE_INTERVAL_SECONDS = device_runtime.HEALTH_PROBE_INTERVAL_SECONDS
+HEALTH_PROBE_TIMEOUT_SECONDS = device_runtime.HEALTH_PROBE_TIMEOUT_SECONDS
+HEALTH_PROBE_FAILURE_LIMIT = device_runtime.HEALTH_PROBE_FAILURE_LIMIT
+HEALTH_FATAL_CONFIRMATIONS = device_runtime.HEALTH_FATAL_CONFIRMATIONS
+HEALTH_EXTERNAL_CONFIRMATIONS = device_runtime.HEALTH_EXTERNAL_CONFIRMATIONS
 L4_EXTERNAL_PROBE_LIMIT_DEFAULT = 3
-HEALTH_MISSING_CONFIRMATIONS = 2
-HEALTH_PID_RESCAN_SECONDS = 1.0
-HEALTH_CLEANUP_GRACE_SECONDS = 2.0
-HEALTH_CLEANUP_SECONDS = 10.0
-HEALTH_WORKER_JOIN_SECONDS = 8.0
-HEALTH_DEADLINE_SWEEP_GRACE_SECONDS = 0.25
-HEALTH_DEADLINE_EXIT_SECONDS = 5.0
-QUARANTINE_SUFFIX = ".quarantine.json"
-QUARANTINE_SCHEMA = "agent-gates-device-quarantine/v1"
-
-_PROC_MEM_LINE = re.compile(
-    r"Process id\s*:\s*(\d+)\s+Process name\s*:\s*(.*?)\s+Process memory\(MB\)\s*:\s*(\d+)"
-)
-_PROC_MEM_NPU = re.compile(r"^\s*NPU ID\s*:\s*(\d+)\s*$", re.MULTILINE)
-_HEALTH_STATUS = re.compile(r"Health(?:\s+Status)?\s*:\s*([A-Za-z][A-Za-z _-]*)", re.IGNORECASE)
+HEALTH_MISSING_CONFIRMATIONS = device_runtime.HEALTH_MISSING_CONFIRMATIONS
+HEALTH_PID_RESCAN_SECONDS = device_runtime.HEALTH_PID_RESCAN_SECONDS
+HEALTH_CLEANUP_GRACE_SECONDS = device_runtime.HEALTH_CLEANUP_GRACE_SECONDS
+HEALTH_CLEANUP_SECONDS = device_runtime.HEALTH_CLEANUP_SECONDS
+HEALTH_WORKER_JOIN_SECONDS = device_runtime.HEALTH_WORKER_JOIN_SECONDS
+HEALTH_DEADLINE_SWEEP_GRACE_SECONDS = device_runtime.HEALTH_DEADLINE_SWEEP_GRACE_SECONDS
+HEALTH_DEADLINE_EXIT_SECONDS = device_runtime.HEALTH_DEADLINE_EXIT_SECONDS
+QUARANTINE_SUFFIX = device_runtime.QUARANTINE_SUFFIX
+QUARANTINE_SCHEMA = device_runtime.QUARANTINE_SCHEMA
 
 
 def _bounded_host_command(argv: list[str], timeout: float) -> dict:
-    """Run a small probe command with a hard wall-clock bound.
-
-    The caller gets ``unreaped`` and ``wchan`` when even SIGKILL cannot make the
-    probe exit (typically D-state in the driver). The probe process is put in its
-    own session and is never allowed to become an unbounded wait.
-    """
-    started = time.monotonic()
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-    except (OSError, ValueError) as exc:
-        return {
-            "argv": list(argv),
-            "pid": None,
-            "returncode": None,
-            "stdout": "",
-            "stderr": "",
-            "seconds": round(time.monotonic() - started, 3),
-            "timedOut": False,
-            "unreaped": False,
-            "wchan": None,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-    try:
-        stdout, stderr = proc.communicate(timeout=max(0.1, float(timeout)))
-        return {
-            "argv": list(argv),
-            "pid": proc.pid,
-            "returncode": proc.returncode,
-            "stdout": stdout or "",
-            "stderr": stderr or "",
-            "seconds": round(time.monotonic() - started, 3),
-            "timedOut": False,
-            "unreaped": False,
-            "wchan": None,
-            "error": None,
-        }
-    except subprocess.TimeoutExpired:
-        wchan = _read_proc_wchan(proc.pid)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        unreaped = False
-        stdout = stderr = ""
-        try:
-            stdout, stderr = proc.communicate(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            unreaped = True
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except OSError:
-                    pass
-        return {
-            "argv": list(argv),
-            "pid": proc.pid,
-            "returncode": proc.returncode,
-            "stdout": stdout or "",
-            "stderr": stderr or "",
-            "seconds": round(time.monotonic() - started, 3),
-            "timedOut": True,
-            "unreaped": unreaped,
-            "wchan": wchan,
-            "error": "probe timed out",
-        }
+    return device_runtime.bounded_host_command(argv, timeout, time_mod=time)
 
 
 def _bounded_smi_command(argv: list[str], timeout: float) -> dict:
-    """Run a bounded npu-smi probe command, retrying transient exit code 215."""
-    backoffs = adapter_runtime.SMI_RETRY_BACKOFF_SECONDS
-    retry_codes = adapter_runtime.SMI_TRANSIENT_RETRY_CODES
-    result: dict | None = None
-    for attempt in range(len(backoffs) + 1):
-        result = _bounded_host_command(argv, timeout)
-        if (
-            result["error"] is None
-            and not result["timedOut"]
-            and not result["unreaped"]
-            and result["returncode"] in retry_codes
-            and attempt < len(backoffs)
-        ):
-            time.sleep(backoffs[attempt])
-            continue
-        return result
-    assert result is not None
-    return result
-
-
-def _npu_id_from_mapping(text: str, device: str) -> tuple[int | None, str | None]:
-    matches: list[int] = []
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) >= 4 and all(field.isdigit() for field in fields[:4]):
-            if int(fields[3]) == int(device):
-                matches.append(int(fields[0]))
-        elif len(fields) >= 3 and all(field.isdigit() for field in fields[:3]):
-            if int(fields[2]) == int(device):
-                matches.append(int(fields[0]))
-    unique = sorted(set(matches))
-    if not unique:
-        return None, f"no Ascend NPU mapped for device index {device} in `npu-smi info -m`"
-    if len(unique) > 1:
-        return None, f"physical device {device} is claimed by multiple npu-smi NPU IDs {unique}"
-    return unique[0], None
+    return device_runtime.bounded_smi_command(
+        argv, timeout, cmd_runner=_bounded_host_command, time_mod=time
+    )
 
 
 def _probe_npu_mapping(device: str, timeout: float) -> dict:
-    smi = adapter_runtime.smi_command()
-    result = _bounded_smi_command([smi, "info", "-m"], timeout)
-    base = {
-        "kind": "mapping",
-        "command": f"{smi} info -m",
-        "probePid": result["pid"],
-        "seconds": result["seconds"],
-        "timedOut": result["timedOut"],
-        "unreaped": result["unreaped"],
-        "wchan": result["wchan"],
-        "returncode": result["returncode"],
-        "npuId": None,
-    }
-    if result["error"] is not None or result["timedOut"] or result["unreaped"]:
-        return {
-            **base,
-            "ok": False,
-            "missing": False,
-            "error": result["error"] or "mapping probe did not complete",
-            "stderrTail": (result["stderr"] or "")[-500:],
-        }
-    if result["returncode"] != 0:
-        return {
-            **base,
-            "ok": False,
-            "missing": False,
-            "error": f"mapping probe exited {result['returncode']}",
-            "stderrTail": (result["stderr"] or result["stdout"] or "")[-500:],
-        }
-    npu_id, error = _npu_id_from_mapping(result["stdout"], device)
-    missing = bool(npu_id is None and error and error.startswith("no Ascend NPU mapped"))
-    return {
-        **base,
-        "ok": npu_id is not None,
-        "missing": missing,
-        "npuId": npu_id,
-        "error": error,
-    }
-
-
-def _health_kind(value: object) -> str:
-    if value is None:
-        return "unknown"
-    token = re.sub(r"[^A-Za-z_]+", "_", str(value).strip()).strip("_").upper()
-    if token in {"OK", "NORMAL", "HEALTHY", "GOOD"}:
-        return "ok"
-    if token in {
-        "ERROR", "FAULT", "FAULTY", "FAIL", "FAILED", "OFFLINE", "DOWN",
-        "CRITICAL", "UNHEALTHY", "ABNORMAL", "NOT_OK", "NOTOK",
-    }:
-        return "fatal"
-    return "unknown"
-
-
-def _health_value_from_health_output(text: str) -> str | None:
-    match = _HEALTH_STATUS.search(text)
-    return match.group(1).strip() if match else None
-
-
-def _health_value_from_info(text: str, npu_id: int) -> str | None:
-    health: dict[int, str] = {}
-    for line in text.splitlines():
-        if "|" not in line:
-            continue
-        cells = [cell.strip() for cell in line.split("|")]
-        if len(cells) >= 4 and cells[1].isdigit() and cells[2].startswith("Ascend"):
-            health[int(cells[1])] = cells[3]
-            continue
-        if len(cells) >= 3:
-            match = re.fullmatch(r"(\d+)\s+\S+", cells[1])
-            if match and cells[2]:
-                health.setdefault(int(match.group(1)), cells[2])
-    return health.get(npu_id)
+    return device_runtime.probe_npu_mapping(
+        device, timeout, smi_runner=_bounded_smi_command
+    )
 
 
 def _probe_device_health(npu_id: int, timeout: float) -> dict:
-    smi = adapter_runtime.smi_command()
-    command = [smi, "info", "-t", "health", "-i", str(npu_id)]
-    result = _bounded_smi_command(command, timeout)
-    base = {
-        "kind": "health",
-        "command": " ".join(command),
-        "probePid": result["pid"],
-        "seconds": result["seconds"],
-        "timedOut": result["timedOut"],
-        "unreaped": result["unreaped"],
-        "wchan": result["wchan"],
-        "returncode": result["returncode"],
-        "healthValue": None,
-        "healthKind": "unavailable",
-        "source": "health",
-    }
-    if result["timedOut"] or result["unreaped"]:
-        return {
-            **base,
-            "ok": False,
-            "error": "device health probe timed out",
-            "stderrTail": (result["stderr"] or "")[-500:],
-        }
-    if result["error"] is None and result["returncode"] == 0:
-        value = _health_value_from_health_output(result["stdout"])
-        if value is not None:
-            return {
-                **base,
-                "ok": True,
-                "healthValue": value,
-                "healthKind": _health_kind(value),
-            }
-
-    # Older npu-smi builds do not support `-t health`; fall back to the health
-    # table in the full dump. Missing/ambiguous rows remain unknown.
-    fallback = _bounded_smi_command([smi, "info"], timeout)
-    fallback_base = {
-        **base,
-        "command": f"{smi} info",
-        "probePid": fallback["pid"],
-        "source": "info-table",
-        "seconds": round(result["seconds"] + fallback["seconds"], 3),
-        "timedOut": fallback["timedOut"],
-        "unreaped": fallback["unreaped"],
-        "wchan": fallback["wchan"],
-        "returncode": fallback["returncode"],
-    }
-    if fallback["error"] is not None or fallback["timedOut"] or fallback["unreaped"]:
-        return {
-            **fallback_base,
-            "ok": False,
-            "error": fallback["error"] or "device health probe did not complete",
-            "stderrTail": (fallback["stderr"] or "")[-500:],
-        }
-    if fallback["returncode"] != 0:
-        return {
-            **fallback_base,
-            "ok": False,
-            "error": f"device health probe exited {fallback['returncode']}",
-            "stderrTail": (fallback["stderr"] or fallback["stdout"] or "")[-500:],
-        }
-    value = _health_value_from_info(fallback["stdout"], npu_id)
-    if value is None:
-        return {
-            **fallback_base,
-            "ok": False,
-            "error": f"device health table did not report NPU ID {npu_id}",
-        }
-    return {
-        **fallback_base,
-        "ok": True,
-        "healthValue": value,
-        "healthKind": _health_kind(value),
-    }
+    return device_runtime.probe_device_health(
+        npu_id, timeout, smi_runner=_bounded_smi_command
+    )
 
 
 def _probe_device_processes(npu_id: int, timeout: float) -> dict:
-    smi = adapter_runtime.smi_command()
-    command = [smi, "info", "-t", "proc-mem", "-i", str(npu_id)]
-    result = _bounded_smi_command(command, timeout)
-    base = {
-        "kind": "occupancy",
-        "command": " ".join(command),
-        "probePid": result["pid"],
-        "seconds": result["seconds"],
-        "timedOut": result["timedOut"],
-        "unreaped": result["unreaped"],
-        "wchan": result["wchan"],
-        "returncode": result["returncode"],
-        "processTableSeen": False,
-    }
-    if result["error"] is not None or result["timedOut"] or result["unreaped"]:
-        return {
-            **base,
-            "ok": False,
-            "error": result["error"] or "occupancy probe did not complete",
-            "stderrTail": (result["stderr"] or "")[-500:],
-        }
-    if result["returncode"] != 0:
-        return {
-            **base,
-            "ok": False,
-            "error": f"occupancy probe exited {result['returncode']}",
-            "stderrTail": (result["stderr"] or result["stdout"] or "")[-500:],
-        }
-    if _PROC_MEM_NPU.search(result["stdout"]) is None:
-        return {
-            **base,
-            "ok": False,
-            "error": f"proc-mem output did not report NPU ID {npu_id}",
-        }
-    seen = "Process id" in result["stdout"] or "No process" in result["stdout"]
-    processes = [
-        {"pid": match.group(1), "name": match.group(2), "memoryMb": match.group(3)}
-        for match in _PROC_MEM_LINE.finditer(result["stdout"])
-    ]
-    return {
-        **base,
-        "ok": seen,
-        "processTableSeen": seen,
-        "processes": processes,
-        "error": None if seen else "proc-mem output had no process table",
-    }
-
-
-def _read_proc_stat(pid: int) -> dict | None:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    try:
-        fields = raw.rsplit(")", 1)[1].split()
-        return {
-            "state": fields[0],
-            "startTime": int(fields[19]),
-        }
-    except (IndexError, ValueError):
-        return None
-
-
-def _read_proc_wchan(pid: int) -> str | None:
-    try:
-        return Path(f"/proc/{pid}/wchan").read_text(encoding="utf-8", errors="replace").strip() or None
-    except OSError:
-        return None
-
-
-def _read_proc_comm(pid: int) -> str:
-    try:
-        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return ""
-
-
-def _pid_has_token(pid: int, token: str) -> bool | None:
-    try:
-        environ = Path(f"/proc/{pid}/environ").read_bytes()
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-    except OSError:
-        return None
-    needle = f"{HEALTH_TOKEN_ENV}={token}".encode("utf-8")
-    return needle in environ.split(b"\0")
-
-
-def _pid_owner_matches(pid: int) -> bool | None:
-    try:
-        return Path(f"/proc/{pid}").stat().st_uid == os.geteuid()
-    except OSError:
-        return None
-
-
-def _scan_token_pids(token: str) -> set[int]:
-    found: set[int] = set()
-    try:
-        entries = list(Path("/proc").iterdir())
-    except OSError:
-        return found
-    own_pid = os.getpid()
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid == own_pid:
-            continue
-        try:
-            if entry.stat().st_uid != os.geteuid():
-                continue
-        except OSError:
-            continue
-        if _pid_has_token(pid, token) is True:
-            found.add(pid)
-    return found
-
-
-def _classify_device_processes(processes: list[dict], token: str) -> dict:
-    own: list[int] = []
-    external: list[int] = []
-    unknown: list[int] = []
-    stale: list[int] = []
-    for row in processes:
-        try:
-            pid = int(row.get("pid", ""))
-        except (TypeError, ValueError):
-            continue
-        if pid == os.getpid():
-            continue
-        stat = _read_proc_stat(pid)
-        if stat is None:
-            stale.append(pid)
-            continue
-        if stat["state"] == "Z":
-            continue
-        if _read_proc_comm(pid) in {"npu-smi", "npu_smi"}:
-            # A concurrent SMI query is not a device workload.
-            continue
-        has_token = _pid_has_token(pid, token)
-        if has_token is True:
-            own.append(pid)
-        elif has_token is False:
-            external.append(pid)
-        elif _pid_owner_matches(pid) is False:
-            external.append(pid)
-        else:
-            unknown.append(pid)
-    return {
-        "own": sorted(set(own)),
-        "external": sorted(set(external)),
-        "unknown": sorted(set(unknown)),
-        "stale": sorted(set(stale)),
-    }
+    return device_runtime.probe_device_processes(
+        npu_id, timeout, smi_runner=_bounded_smi_command
+    )
 
 
 def _kill_token_processes(token: str) -> dict:
-    """Signal only processes carrying this run's token, bounded and targeted."""
-    started = time.monotonic()
-    seen: set[int] = set()
-    sigterm: set[int] = set()
-    sigkill: set[int] = set()
-
-    def _alive() -> list[int]:
-        alive: list[int] = []
-        for pid in sorted(seen):
-            stat = _read_proc_stat(pid)
-            if stat is None or stat["state"] == "Z":
-                continue
-            if _pid_has_token(pid, token) is not True:
-                continue
-            alive.append(pid)
-        return alive
-
-    grace_end = started + max(0.0, HEALTH_CLEANUP_GRACE_SECONDS)
-    while True:
-        seen.update(_scan_token_pids(token))
-        alive = _alive()
-        if not alive:
-            break
-        now = time.monotonic()
-        if now >= grace_end:
-            break
-        for pid in alive:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                sigterm.add(pid)
-            except (ProcessLookupError, PermissionError):
-                pass
-        time.sleep(0.1)
-
-    kill_end = time.monotonic() + max(0.0, HEALTH_CLEANUP_SECONDS)
-    while True:
-        seen.update(_scan_token_pids(token))
-        alive = _alive()
-        if not alive:
-            break
-        now = time.monotonic()
-        if now >= kill_end:
-            break
-        for pid in alive:
-            try:
-                os.kill(pid, signal.SIGKILL)
-                sigkill.add(pid)
-            except (ProcessLookupError, PermissionError):
-                pass
-        time.sleep(0.1)
-
-    surviving = _alive()
-    return {
-        "attempted": bool(seen),
-        "seconds": round(time.monotonic() - started, 3),
-        "pids": sorted(seen)[:20],
-        "sigterm": sorted(sigterm)[:20],
-        "sigkill": sorted(sigkill)[:20],
-        "surviving": surviving[:20],
-        "survivingProcesses": [
-            identity
-            for pid in surviving[:20]
-            if (identity := _process_identity(pid)) is not None
-        ],
-        "incomplete": bool(surviving),
-    }
+    return device_runtime.kill_token_processes(
+        token,
+        grace_seconds=HEALTH_CLEANUP_GRACE_SECONDS,
+        cleanup_seconds=HEALTH_CLEANUP_SECONDS,
+        token_env=HEALTH_TOKEN_ENV,
+        process_identity_fn=_process_identity,
+        time_mod=time,
+    )
 
 
-def _retire_stuck_probe(pid: int) -> None:
-    """Reap our own exited probe child without ever blocking on a D-state probe."""
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except (ChildProcessError, OSError):
-        pass
-
-
-class _RunHealthMonitor:
-    """Sample one run's card health and occupancy without owning it."""
+class _RunHealthMonitor(device_runtime.RunHealthMonitor):
+    """TileFoundry wrapper preserving module-level probe and clock patch seams."""
 
     def __init__(
         self,
@@ -3484,418 +2702,38 @@ class _RunHealthMonitor:
         shared_max_hbm_mb: int = SHARED_MAX_HBM_MB_DEFAULT,
         allow_external_in_shared: bool = False,
     ) -> None:
-        self.device = device
-        self.mode = mode
-        self.token = token
-        self.phase_getter = phase_getter
-        self.occupancy_policy = occupancy_policy
-        self.shared_max_ext_procs = max(1, int(shared_max_ext_procs))
-        self.shared_max_hbm_mb = max(256, int(shared_max_hbm_mb))
-        self.allow_external_in_shared = bool(allow_external_in_shared)
-        self.started = time.monotonic()
-        self.probe_interval = max(0.01, float(HEALTH_PROBE_INTERVAL_SECONDS))
-        self.probe_timeout = max(0.05, float(HEALTH_PROBE_TIMEOUT_SECONDS))
-        self.failure_limit = max(1, int(HEALTH_PROBE_FAILURE_LIMIT))
-        self.fatal_limit = max(1, int(HEALTH_FATAL_CONFIRMATIONS))
-        self.external_limit = max(
-            1,
-            int(
-                HEALTH_EXTERNAL_CONFIRMATIONS
-                if external_limit is None
-                else external_limit
+        resolved_external = (
+            HEALTH_EXTERNAL_CONFIRMATIONS if external_limit is None else external_limit
+        )
+        super().__init__(
+            device=device,
+            mode=mode,
+            token=token,
+            phase_getter=phase_getter,
+            external_limit=resolved_external,
+            occupancy_policy=occupancy_policy,
+            shared_max_ext_procs=shared_max_ext_procs,
+            shared_max_hbm_mb=shared_max_hbm_mb,
+            allow_external_in_shared=allow_external_in_shared,
+            abort_on_external_occupancy=(mode in {"fast", "l3", "l4"}),
+            abort_on_occupancy_unknown=(mode == "l4"),
+            initial_unknown_signals=(
+                ("l4_internal_fault_counters_unavailable",) if mode == "l4" else ()
             ),
+            occupancy_unknown_label="L4 occupancy" if mode == "l4" else "device occupancy",
+            probe_interval=HEALTH_PROBE_INTERVAL_SECONDS,
+            probe_timeout=HEALTH_PROBE_TIMEOUT_SECONDS,
+            failure_limit=HEALTH_PROBE_FAILURE_LIMIT,
+            fatal_limit=HEALTH_FATAL_CONFIRMATIONS,
+            missing_limit=HEALTH_MISSING_CONFIRMATIONS,
+            pid_rescan_seconds=HEALTH_PID_RESCAN_SECONDS,
+            probe_mapping_fn=_probe_npu_mapping,
+            probe_health_fn=_probe_device_health,
+            probe_processes_fn=_probe_device_processes,
+            kill_token_fn=_kill_token_processes,
+            process_identity_fn=_process_identity,
+            time_mod=time,
         )
-        self.missing_limit = max(1, int(HEALTH_MISSING_CONFIRMATIONS))
-        self.started_at = _timestamp()
-        self.last_scan = 0.0
-        self.known_pids: set[int] = set()
-        self.last_probe_at = 0.0
-        self.last_probe: dict | None = None
-        self.last_mapping_check: dict | None = None
-        self.npu_id: int | None = None
-        self.health = "not_probed"
-        self.health_unknown = False
-        self.probe_failures = 0
-        self.occupancy_failures = 0
-        self.fatal_streak = 0
-        self.non_ok_streak = 0
-        self.missing_streak = 0
-        self.external_streak = 0
-        self.occupancy = "not_checked"
-        self.own_pids: list[int] = []
-        self.external_pids: list[int] = []
-        self.unknown_pids: list[int] = []
-        self.stuck_probes: dict[int, dict] = {}
-        self.stuck_probe_history: set[int] = set()
-        self.unknown_signals: set[str] = set()
-        if mode == "l4":
-            # L4's internal device-fault counters are not exposed by the host
-            # SMI interface; record that limitation instead of inferring health.
-            self.unknown_signals.add("l4_internal_fault_counters_unavailable")
-        self.abort: dict | None = None
-        self.cleanup_result: dict | None = None
-        self.outcome = "running"
-
-    def _phase_name(self) -> str | None:
-        if self.phase_getter is None:
-            return None
-        try:
-            return self.phase_getter()
-        except Exception:
-            return None
-
-    def _refresh_processes(self, now: float) -> None:
-        if now - self.last_scan >= max(0.05, float(HEALTH_PID_RESCAN_SECONDS)):
-            current = _scan_token_pids(self.token)
-            self.last_scan = now
-        else:
-            current = {
-                pid for pid in self.known_pids
-                if _pid_has_token(pid, self.token) is True
-            }
-        self.known_pids = current
-
-    def _abort_run(
-        self,
-        kind: str,
-        reason: str,
-        *,
-        occupancy: str | None = None,
-        health_unknown: bool = False,
-    ) -> dict:
-        if self.abort is None:
-            self.abort = {
-                "kind": kind,
-                "reason": reason,
-                "at": _timestamp(),
-                "phase": self._phase_name(),
-                "device": self.device,
-                "npuId": self.npu_id,
-                "occupancy": occupancy,
-                "healthUnknown": bool(health_unknown),
-                "stuckProbePids": sorted(self.stuck_probes)[:20],
-            }
-            self.health_unknown = self.health_unknown or health_unknown
-        return self.abort
-
-    def _note_stuck_probe(self, probe: dict) -> None:
-        """Track a probe that survived SIGKILL so new probes are not stacked on it."""
-        if not probe.get("unreaped"):
-            return
-        pid = probe.get("probePid")
-        if not isinstance(pid, int):
-            return
-        identity = _process_identity(pid)
-        if identity is None:
-            # The probe exited (or is a zombie) between SIGKILL and this check.
-            _retire_stuck_probe(pid)
-            return
-        self.stuck_probes[pid] = identity
-        self.stuck_probe_history.add(pid)
-        self.unknown_signals.add("device_probe_unreaped")
-
-    def _stuck_probe_alive(self) -> bool:
-        active: dict[int, dict] = {}
-        for pid, identity in self.stuck_probes.items():
-            status = _identity_status(identity)
-            if status in {"alive", "unknown"}:
-                # Indeterminate is treated like alive: never stack more probes
-                # on a driver that may be wedged.
-                active[pid] = identity
-            else:
-                _retire_stuck_probe(pid)
-        self.stuck_probes = active
-        return bool(active)
-
-    def _count_probe_failure(self, reason: str) -> None:
-        self.probe_failures += 1
-        if self.probe_failures >= self.failure_limit:
-            self._abort_run(
-                "probe_unavailable",
-                f"device probe unavailable for {self.probe_failures} "
-                f"consecutive attempts: {reason}",
-                health_unknown=True,
-            )
-
-    def _note_missing_mapping(self, *, detail: str) -> None:
-        self.missing_streak += 1
-        self.probe_failures = 0
-        self.health = "missing"
-        if self.missing_streak >= self.missing_limit:
-            self._abort_run(
-                "device_missing",
-                f"target device {self.device} is no longer mapped by "
-                f"`npu-smi info -m` on {self.missing_streak} consecutive probes "
-                f"({detail}); this run's work cannot be scheduled there",
-                occupancy="missing",
-            )
-
-    def _recheck_mapping_after_failure(self) -> bool:
-        """Distinguish a disappeared card from an unreadable health probe."""
-        mapping = _probe_npu_mapping(self.device, self.probe_timeout)
-        self.last_mapping_check = mapping
-        self._note_stuck_probe(mapping)
-        if mapping.get("ok"):
-            self.npu_id = int(mapping["npuId"])
-            self.missing_streak = 0
-            return False
-        if mapping.get("missing"):
-            self._note_missing_mapping(detail=str(mapping.get("error")))
-            return True
-        self.missing_streak = 0
-        return False
-
-    def _probe(self) -> None:
-        probe_timeout = self.probe_timeout
-        if self._stuck_probe_alive():
-            self.last_probe = {
-                "at": _timestamp(),
-                "kind": "probe_stuck",
-                "probePids": sorted(self.stuck_probes)[:20],
-                "error": "a previous probe did not exit after SIGKILL; "
-                "new probes are suppressed",
-            }
-            self.health = "unknown"
-            self._count_probe_failure(
-                f"probe process(es) {sorted(self.stuck_probes)[:8]} did not exit"
-            )
-            return
-
-        if self.npu_id is None:
-            mapping = _probe_npu_mapping(self.device, probe_timeout)
-            self.last_mapping_check = mapping
-            self._note_stuck_probe(mapping)
-            if not mapping.get("ok"):
-                self.last_probe = {
-                    "at": _timestamp(),
-                    "npuId": None,
-                    "healthKind": "missing" if mapping.get("missing") else "unavailable",
-                    "mapping": mapping,
-                    "error": mapping.get("error"),
-                }
-                if mapping.get("missing"):
-                    self._note_missing_mapping(detail=str(mapping.get("error")))
-                else:
-                    self.missing_streak = 0
-                    self._count_probe_failure(str(mapping.get("error")))
-                return
-            self.npu_id = int(mapping["npuId"])
-            self.missing_streak = 0
-
-        health = _probe_device_health(self.npu_id, probe_timeout)
-        self._note_stuck_probe(health)
-        row: dict = {
-            "at": _timestamp(),
-            "npuId": self.npu_id,
-            "health": health,
-        }
-        self.last_probe = row
-        kind = health.get("healthKind")
-        if kind == "ok":
-            self.probe_failures = 0
-            self.fatal_streak = 0
-            self.non_ok_streak = 0
-            self.missing_streak = 0
-            self.health = "ok"
-        elif kind == "fatal":
-            self.fatal_streak += 1
-            self.probe_failures = 0
-            self.non_ok_streak = 0
-            self.missing_streak = 0
-            self.health = "fatal"
-            if self.fatal_streak >= self.fatal_limit:
-                self._abort_run(
-                    "device_error",
-                    "device health reports "
-                    f"{health.get('healthValue')!r} for NPU {self.npu_id} "
-                    f"on {self.fatal_streak} consecutive probes",
-                )
-                return
-        elif health.get("ok") and health.get("healthValue") is not None:
-            # Parsed but not a recognised healthy value (e.g. Warning). Record
-            # it as non-OK; it is not a confirmed fatal fault and never a
-            # reason to kill a possibly long-running kernel.
-            self.probe_failures = 0
-            self.fatal_streak = 0
-            self.missing_streak = 0
-            self.non_ok_streak += 1
-            self.health = "non_ok"
-            self.unknown_signals.add("device_health_non_ok")
-        else:
-            self.fatal_streak = 0
-            self.non_ok_streak = 0
-            self.health = "unknown"
-            if health.get("unreaped"):
-                # Do not launch another probe against a wedged driver; the
-                # stuck-probe check at the top of the next interval takes over.
-                self._count_probe_failure(str(health.get("error")))
-                return
-            if self._recheck_mapping_after_failure():
-                return
-            self._count_probe_failure(
-                str(health.get("error") or health.get("healthValue"))
-            )
-            return
-
-        occupancy = _probe_device_processes(self.npu_id, probe_timeout)
-        self._note_stuck_probe(occupancy)
-        row["occupancy"] = occupancy
-        if not occupancy.get("ok"):
-            self.occupancy = "unknown"
-            self.occupancy_failures += 1
-            self.unknown_signals.add("device_occupancy_unavailable")
-            if self.mode == "l4" and self.occupancy_failures >= self.failure_limit:
-                self._abort_run(
-                    "occupancy_unknown",
-                    "L4 occupancy could not be observed for "
-                    f"{self.occupancy_failures} consecutive attempts: "
-                    f"{occupancy.get('error')}",
-                    occupancy="unknown",
-                    health_unknown=True,
-                )
-            return
-
-        self.occupancy_failures = 0
-        classes = _classify_device_processes(
-            list(occupancy.get("processes") or []), self.token
-        )
-        self.own_pids = classes["own"]
-        self.external_pids = classes["external"]
-        self.unknown_pids = classes["unknown"]
-        if self.unknown_pids:
-            self.unknown_signals.add("device_process_environ_unreadable")
-        if self.external_pids:
-            self.occupancy = f"shared({len(self.external_pids)})"
-        elif self.unknown_pids:
-            self.occupancy = "unknown"
-        elif self.own_pids:
-            self.occupancy = "own"
-        else:
-            self.occupancy = "free"
-
-        if self.external_pids:
-            if self.occupancy_policy == "shared_quiet":
-                if self.allow_external_in_shared:
-                    self.external_streak = 0
-                else:
-                    ext_pid_strs = {str(pid) for pid in self.external_pids}
-                    ext_mem_mb = 0
-                    for proc_row in occupancy.get("processes") or []:
-                        if str(proc_row.get("pid") or "").strip() in ext_pid_strs:
-                            try:
-                                ext_mem_mb += int(proc_row.get("memoryMb") or 0)
-                            except (TypeError, ValueError):
-                                pass
-                    if (
-                        ext_mem_mb > self.shared_max_hbm_mb
-                        or len(self.external_pids) > self.shared_max_ext_procs + 4
-                    ):
-                        self.external_streak += 1
-                        if self.mode in {"fast", "l3", "l4"} and self.external_streak >= self.external_limit:
-                            self._abort_run(
-                                "external_occupancy",
-                                f"{self.mode.upper()} under shared_quiet exceeded heavy contention "
-                                f"limit ({len(self.external_pids)} procs, {ext_mem_mb}MB > "
-                                f"{self.shared_max_ext_procs + 4} procs / {self.shared_max_hbm_mb}MB) "
-                                f"on NPU {self.npu_id} for {self.external_streak} consecutive probes",
-                                occupancy=f"shared({len(self.external_pids)})",
-                            )
-                    else:
-                        self.external_streak = 0
-            else:
-                self.external_streak += 1
-                if self.mode in {"fast", "l3", "l4"} and self.external_streak >= self.external_limit:
-                    self._abort_run(
-                        "external_occupancy",
-                        f"{self.mode.upper()} lost exclusivity after the lease opened: external device "
-                        f"process(es) {self.external_pids[:8]} remained on NPU {self.npu_id} "
-                        f"for {self.external_streak} consecutive probes",
-                        occupancy=f"shared({len(self.external_pids)})",
-                    )
-        else:
-            self.external_streak = 0
-
-    def poll(self) -> dict | None:
-        now = time.monotonic()
-        self._refresh_processes(now)
-        if self.known_pids and now - self.last_probe_at >= self.probe_interval:
-            self.last_probe_at = now
-            self._probe()
-        return self.abort
-
-    def cleanup_probes(self) -> dict:
-        """Stop and reap our own stuck probes; never touches workload processes."""
-        started = time.monotonic()
-        pids = sorted(self.stuck_probes)
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        deadline = started + 1.0
-        while time.monotonic() < deadline:
-            if not self._stuck_probe_alive():
-                break
-            time.sleep(0.05)
-        remaining = sorted(self.stuck_probes)
-        for pid in remaining:
-            _retire_stuck_probe(pid)
-        return {
-            "pids": pids[:20],
-            "remaining": remaining[:20],
-            "seconds": round(time.monotonic() - started, 3),
-        }
-
-    def cleanup(self, *, aborted: bool) -> dict:
-        result = _kill_token_processes(self.token)
-        result["probeCleanup"] = self.cleanup_probes()
-        self.cleanup_result = result
-        if aborted:
-            self.outcome = "aborted"
-        elif result.get("surviving"):
-            self.outcome = "cleanup_incomplete"
-        return result
-
-    def finish(self, outcome: str, *, force: bool = False) -> None:
-        if force or self.outcome == "running":
-            self.outcome = outcome
-
-    def snapshot(self) -> dict:
-        data: dict = {
-            "enabled": True,
-            "mode": self.mode,
-            "device": self.device,
-            "npuId": self.npu_id,
-            "startedAt": self.started_at,
-            "probeIntervalSeconds": self.probe_interval,
-            "probeTimeoutSeconds": self.probe_timeout,
-            "health": self.health,
-            "healthUnknown": bool(self.health_unknown),
-            "occupancy": self.occupancy,
-            "probeFailures": self.probe_failures,
-            "occupancyFailures": self.occupancy_failures,
-            "fatalHealthStreak": self.fatal_streak,
-            "nonOkHealthStreak": self.non_ok_streak,
-            "missingMappingStreak": self.missing_streak,
-            "externalOccupancyStreak": self.external_streak,
-            "ownProcessCount": len(self.known_pids),
-            "ownPids": sorted(self.known_pids)[:20],
-            "externalProcessCount": len(self.external_pids),
-            "externalPids": list(self.external_pids)[:20],
-            "unknownProcessCount": len(self.unknown_pids),
-            "unknownPids": list(self.unknown_pids)[:20],
-            "stuckProbePids": sorted(self.stuck_probes)[:20],
-            "stuckProbePidsObserved": sorted(self.stuck_probe_history)[:20],
-            "lastProbe": self.last_probe,
-            "lastMappingCheck": self.last_mapping_check,
-            "unknownSignals": sorted(self.unknown_signals),
-            "outcome": self.outcome,
-        }
-        if self.abort is not None:
-            data["abort"] = dict(self.abort)
-        if self.cleanup_result is not None:
-            data["cleanup"] = dict(self.cleanup_result)
-        return data
 
 
 def _run_host_bash_monitored(
@@ -3913,234 +2751,31 @@ def _run_host_bash_monitored(
     allow_external_in_shared: bool = False,
     **kwargs,
 ) -> subprocess.CompletedProcess[str]:
-    """Run one existing host command while sampling this run's health.
-
-    The command and its timeout/cleanup semantics are unchanged: it still runs
-    through adapter_runtime.run_host_bash. The monitor only adds (a) bounded
-    health/occupancy probes and (b) a targeted signal sweep over processes that
-    inherited this run's opaque token when a confirmed fault must end the run.
-    Surrendered device work that survives that sweep is recorded in the
-    per-card quarantine marker before the caller releases the lease.
-    """
-    token = secrets.token_hex(16)
-    child_env = dict(kwargs.pop("env", None) or os.environ)
-    child_env[HEALTH_TOKEN_ENV] = token
-    kwargs["env"] = child_env
-    monitor = _RunHealthMonitor(
-        device=device,
+    return device_runtime.run_host_bash_monitored(
+        command,
         mode=mode,
-        token=token,
+        device=device,
+        monitor_sink=monitor_sink,
         phase_getter=phase_getter,
-        external_limit=external_probe_limit,
+        lease_path=lease_path,
+        external_probe_limit=external_probe_limit,
         occupancy_policy=occupancy_policy,
         shared_max_ext_procs=shared_max_ext_procs,
         shared_max_hbm_mb=shared_max_hbm_mb,
         allow_external_in_shared=allow_external_in_shared,
+        pre_release_intrusion_check=(mode in {"fast", "l4"}),
+        monitor_cls=_RunHealthMonitor,
+        kill_token_fn=_kill_token_processes,
+        quarantine_cleanup_fn=_quarantine_cleanup,
+        time_mod=time,
+        health_poll_seconds=HEALTH_POLL_SECONDS,
+        deadline_sweep_grace_seconds=HEALTH_DEADLINE_SWEEP_GRACE_SECONDS,
+        deadline_exit_seconds=HEALTH_DEADLINE_EXIT_SECONDS,
+        worker_join_seconds=HEALTH_WORKER_JOIN_SECONDS,
+        error_cls=BridgeError,
+        thread_name=f"tilefoundry-health-run-{os.getpid()}",
+        **kwargs,
     )
-    resolved_lease = lease_path
-    if resolved_lease is None:
-        resolved_lease = os.environ.get("AGENT_GATES_DEVICE_LEASE_PATH", "").strip() or None
-    lease_resource = os.environ.get(
-        "AGENT_GATES_DEVICE_LEASE_RESOURCE", f"npu:{device}"
-    ).strip()
-    result: dict = {}
-    started = time.monotonic()
-    run_timeout = kwargs.get("timeout")
-    deadline = (
-        started + float(run_timeout)
-        if isinstance(run_timeout, (int, float)) and float(run_timeout) > 0
-        else None
-    )
-    deadline_sweep: dict | None = None
-    deadline_exit_at: float | None = None
-    deadline_unreapable = False
-
-    def _runner() -> None:
-        try:
-            result["completed"] = adapter_runtime.run_host_bash(command, **kwargs)
-        except BaseException as exc:  # re-raised in the calling thread
-            result["error"] = exc
-
-    thread = threading.Thread(
-        target=_runner,
-        name=f"tilefoundry-health-run-{os.getpid()}",
-        daemon=True,
-    )
-    thread.start()
-
-    def _cleanup(aborted: bool, reason: str) -> dict:
-        if monitor.cleanup_result is not None:
-            return monitor.cleanup_result
-        cleanup = monitor.cleanup(aborted=aborted)
-        cleanup["workerJoined"] = not thread.is_alive()
-        cleanup["quarantine"] = _quarantine_cleanup(
-            cleanup,
-            lease_path=resolved_lease,
-            resource=lease_resource,
-            device=device,
-            token=token,
-            phase=monitor._phase_name(),
-            reason=reason,
-        )
-        if deadline_sweep is not None:
-            cleanup["deadlineSweep"] = deadline_sweep
-        monitor.cleanup_result = cleanup
-        return cleanup
-
-    def _quarantine_note(cleanup: dict) -> str:
-        quarantine = cleanup.get("quarantine") or {}
-        if quarantine.get("written"):
-            return (
-                f"; card quarantined for successors: {quarantine.get('path')} "
-                f"(reason={quarantine.get('reason')})"
-            )
-        if quarantine.get("writeError"):
-            return f"; quarantine marker could not be written: {quarantine.get('writeError')}"
-        return ""
-
-    try:
-        while True:
-            thread.join(timeout=max(0.01, float(HEALTH_POLL_SECONDS)))
-            if not thread.is_alive():
-                break
-            if (
-                deadline is not None
-                and deadline_sweep is None
-                and time.monotonic()
-                >= deadline + max(0.0, float(HEALTH_DEADLINE_SWEEP_GRACE_SECONDS))
-            ):
-                # run_host_bash has already applied its own timeout. An escaped
-                # descendant can still hold the stdout/stderr pipes open and
-                # make its final communicate() wait for that descendant, so the
-                # recipe deadline alone would not bound this call. Sweep only
-                # processes carrying this run's opaque token; this is the same
-                # bounded cleanup, applied at the deadline instead of after it.
-                deadline_sweep = _kill_token_processes(token)
-                deadline_exit_at = (
-                    time.monotonic()
-                    + max(0.0, float(HEALTH_DEADLINE_EXIT_SECONDS))
-                )
-            if (
-                deadline_exit_at is not None
-                and thread.is_alive()
-                and time.monotonic() >= deadline_exit_at
-            ):
-                # A D-state descendant can survive SIGKILL and keep the runner
-                # blocked on its inherited pipes. Do not wait for the recipe's
-                # outer bound: return a bounded result and fence the card with
-                # the surviving identities recorded by the quarantine marker.
-                abort_reason = (
-                    "recipe deadline exceeded and this run's process cleanup "
-                    "could not complete within "
-                    f"{HEALTH_DEADLINE_EXIT_SECONDS}s after the deadline sweep"
-                )
-                cleanup = _cleanup(True, abort_reason)
-                cleanup["workerJoined"] = False
-                monitor.finish("deadline_unreclaimable", force=True)
-                monitor_sink.update(monitor.snapshot())
-                quarantine = cleanup.get("quarantine") or {}
-                deadline_unreapable = True
-                raise BridgeError(
-                    f"host command did not exit within {run_timeout}s and its "
-                    f"remaining processes could not be reaped: "
-                    f"{cleanup.get('surviving')}"
-                    + _quarantine_note(cleanup),
-                    category="infra",
-                    occupancy=(
-                        "quarantined" if quarantine.get("written") else None
-                    ),
-                )
-            if monitor.poll() is not None:
-                if not thread.is_alive():
-                    break
-                abort = monitor.abort or {}
-                cleanup = _cleanup(
-                    True,
-                    f"runtime health abort ({abort.get('kind')}) in phase "
-                    f"{abort.get('phase') or 'unknown'}",
-                )
-                thread.join(timeout=max(0.0, float(HEALTH_WORKER_JOIN_SECONDS)))
-                cleanup["workerJoined"] = not thread.is_alive()
-                monitor_sink.update(monitor.snapshot())
-                completed = result.get("completed")
-                tail = ""
-                if completed is not None:
-                    tail = (getattr(completed, "stderr", "") or "")[-1500:]
-                category = (
-                    "occupancy"
-                    if abort.get("kind") in {"external_occupancy", "occupancy_unknown"}
-                    else "environment"
-                )
-                message = (
-                    f"runtime health abort ({abort.get('kind')}) in phase "
-                    f"{abort.get('phase') or 'unknown'} on device {device} "
-                    f"(npu {monitor.npu_id}): {abort.get('reason')}"
-                )
-                if cleanup.get("surviving"):
-                    message += (
-                        f"; process cleanup incomplete: {cleanup.get('surviving')}"
-                    )
-                message += _quarantine_note(cleanup)
-                if tail.strip():
-                    message += f"; last stderr: {tail.strip()}"
-                raise BridgeError(
-                    message,
-                    category=category,
-                    occupancy=abort.get("occupancy"),
-                )
-    except KeyboardInterrupt:
-        _cleanup(True, "interrupted by KeyboardInterrupt")
-        thread.join(timeout=max(0.0, float(HEALTH_WORKER_JOIN_SECONDS)))
-        monitor_sink.update(monitor.snapshot())
-        raise
-    except BaseException:
-        # The explicit abort below raises BridgeError from inside this try;
-        # its cleanup result must not be replaced by an empty second sweep.
-        _cleanup(True, "run ended by an exception")
-        if not deadline_unreapable:
-            thread.join(timeout=max(0.0, float(HEALTH_WORKER_JOIN_SECONDS)))
-        monitor_sink.update(monitor.snapshot())
-        raise
-
-    if "error" in result:
-        error = result["error"]
-        if not isinstance(error, KeyboardInterrupt):
-            cleanup = _cleanup(False, f"runner error ({type(error).__name__})")
-            cleanup["workerJoined"] = not thread.is_alive()
-        monitor.finish("runner_error")
-        monitor_sink.update(monitor.snapshot())
-        raise error
-    completed = result["completed"]
-    if mode in {"fast", "l4"} and monitor.known_pids:
-        monitor._probe()
-        if monitor.abort is not None and monitor.abort.get("kind") == "external_occupancy":
-            abort = monitor.abort
-            cleanup = _cleanup(True, f"post-run intrusion fence ({abort.get('kind')})")
-            monitor_sink.update(monitor.snapshot())
-            raise BridgeError(
-                f"runtime health abort ({abort.get('kind')}) before window release on device "
-                f"{device} (npu {monitor.npu_id}): {abort.get('reason')}"
-                + _quarantine_note(cleanup),
-                category="occupancy",
-                occupancy=abort.get("occupancy"),
-            )
-    cleanup = _cleanup(
-        False, f"host command finished (exit {completed.returncode})"
-    )
-    cleanup["workerJoined"] = not thread.is_alive()
-    if cleanup.get("surviving"):
-        monitor.finish("cleanup_incomplete")
-        monitor_sink.update(monitor.snapshot())
-        raise BridgeError(
-            "host command finished but this run's processes could not be "
-            f"terminated before releasing the device window: {cleanup.get('surviving')}"
-            + _quarantine_note(cleanup),
-            category="infra",
-            occupancy="quarantined" if (cleanup.get("quarantine") or {}).get("written") else None,
-        )
-    monitor.finish("completed")
-    monitor_sink.update(monitor.snapshot())
-    return completed
 
 
 @contextmanager
@@ -4711,12 +3346,7 @@ def _redact_llm_credential(text: str | bytes, credential: str) -> str:
 
 
 def _window_evidence(occupancy: str, window: dict) -> dict:
-    return {
-        "windowOpened": True,
-        "windowReleased": True,
-        "occupancyRecorded": occupancy in {"free", "unknown"} or occupancy.startswith("shared("),
-        "deviceWindow": window,
-    }
+    return device_runtime.window_evidence(occupancy, window)
 
 
 @contextmanager
