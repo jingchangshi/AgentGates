@@ -197,5 +197,38 @@ class SharedLockRootPermissionsCase(unittest.TestCase):
                 os.umask(old_umask)
 
 
+class QuarantineIdentityCase(unittest.TestCase):
+    """Malformed or boolean process identities must not be misclassified as gone."""
+
+    def test_boolean_and_nonpositive_pid_or_starttime_return_unknown(self):
+        from agent_gates import device_runtime
+
+        for bad_ident in (
+            {"pid": True, "startTime": True},
+            {"pid": False, "startTime": 100},
+            {"pid": 100, "startTime": True},
+            {"pid": 0, "startTime": 100},
+            {"pid": -5, "startTime": 100},
+            {"pid": 100, "startTime": 0},
+            {"pid": 100, "startTime": -1},
+        ):
+            self.assertEqual(device_runtime.identity_status(bad_ident), "unknown", bad_ident)
+
+        with tempfile.TemporaryDirectory() as td:
+            lease_path = Path(td) / "npu-2.lock"
+            q_path = device_runtime.quarantine_path(lease_path)
+            q_path.write_text(json.dumps({
+                "schema": device_runtime.QUARANTINE_SCHEMA,
+                "resource": "npu:2",
+                "device": "2",
+                "reason": "corrupt bool identity",
+                "processes": [{"pid": True, "startTime": True}],
+            }), encoding="utf-8")
+            result = device_runtime.read_quarantine(lease_path)
+            self.assertIsNotNone(result)
+            self.assertTrue(result["blocked"])
+            self.assertTrue(q_path.is_file(), "unknown identity must preserve quarantine marker")
+
+
 if __name__ == '__main__':
     unittest.main()

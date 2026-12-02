@@ -173,7 +173,7 @@ def identity_status(identity: object) -> str:
         return "unknown"
     pid = identity.get("pid")
     started = identity.get("startTime")
-    if not isinstance(pid, int) or not isinstance(started, int):
+    if type(pid) is not int or type(started) is not int or pid <= 0 or started <= 0:
         return "unknown"
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")

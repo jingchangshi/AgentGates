@@ -189,6 +189,24 @@ class ClassifyFailoverTests(unittest.TestCase):
             }
             self.assertFalse(classify_failover_eligibility(self._status(), receipt).retryable, cat)
 
+        # Mixed RESOURCE hints containing non-device keywords must NOT fail over
+        for detail in (
+            "disk full for device cache",
+            "venv missing for npu device",
+            "pip wheel missing on card 2",
+            "conda environment corrupt for device",
+        ):
+            receipt = {
+                "status": "BLOCKED_ENV",
+                "gates": [{"gateId": "npu", "status": "BLOCKED_ENV",
+                           "failures": ["CONFIG_CHECK_FAILED"],
+                           "configObservation": {"category": "RESOURCE", "detail": detail},
+                           "observations": {}}],
+            }
+            dec = classify_failover_eligibility(self._status(), receipt)
+            self.assertFalse(dec.retryable, detail)
+            self.assertEqual(dec.classification, "non_device_resource_error")
+
         # Unattributed / failed / timeout / empty probes
         for probe_cls in ("DEVICE_PROBE_UNATTRIBUTED", "DEVICE_PROBE_TIMEOUT",
                           "DEVICE_PROBE_FAILED", "DEVICE_PROBE_EMPTY_OUTPUT"):
@@ -613,6 +631,56 @@ class FailoverIntegrationTests(unittest.TestCase):
         self.assertEqual(res["status"], "FAIL")
         self.assertEqual(len(res["attempts"]), 1)
         self.assertEqual(res["attempts"][0]["classification"], "fail")
+
+    def test_run_pool_rejects_non_finite_deadline_and_poll_interval(self):
+        code = "import json; print(json.dumps({'ok': True}))\n"
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+        )
+        for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True):
+            with self.assertRaises(api.APIError) as caught_deadline:
+                run_pool(
+                    manager,
+                    workspace="ws",
+                    adapter="mock-npu",
+                    gates=["mock-device"],
+                    deadline_seconds=bad,
+                )
+            self.assertIs(caught_deadline.exception.code, api.ErrorCode.INVALID_REQUEST)
+            with self.assertRaises(api.APIError) as caught_poll:
+                run_pool(
+                    manager,
+                    workspace="ws",
+                    adapter="mock-npu",
+                    gates=["mock-device"],
+                    poll_interval=bad,
+                )
+            self.assertIs(caught_poll.exception.code, api.ErrorCode.INVALID_REQUEST)
+
+        with patch("agent_gates.cli.ExecutionManager", return_value=manager):
+            from io import StringIO
+            for args in (
+                ["--deadline-seconds", "nan"],
+                ["--deadline-seconds", "inf"],
+                ["--poll-interval", "nan"],
+                ["--poll-interval", "inf"],
+            ):
+                buf = StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main([
+                        "run-pool",
+                        "--workspace", "ws",
+                        "--adapter", "mock-npu",
+                        "--gate", "mock-device",
+                        *args,
+                        "--json",
+                    ])
+                self.assertEqual(rc, 2, args)
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(payload["code"], "INVALID_REQUEST", args)
+        self.assertEqual(manager.systemd.started, [])
 
 
 if __name__ == "__main__":

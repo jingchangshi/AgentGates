@@ -9,6 +9,7 @@ single physical device.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import time
 
 from . import api_types as api
@@ -60,10 +61,10 @@ class FailoverDecision:
 
 def _is_device_resource_detail(detail: str) -> bool:
     lower = detail.lower()
-    if any(hint in lower for hint in _DEVICE_RESOURCE_HINTS):
-        return True
     if any(hint in lower for hint in _NON_DEVICE_ONLY_HINTS):
         return False
+    if any(hint in lower for hint in _DEVICE_RESOURCE_HINTS):
+        return True
     return False
 
 
@@ -334,16 +335,26 @@ def run_pool(
 ) -> dict:
     """Execute one request across a finite authorized device pool with bounded failover."""
     clock = time_mod or time
-    if type(deadline_seconds) is bool or not isinstance(deadline_seconds, (int, float)) or deadline_seconds <= 0:
+    if (
+        type(deadline_seconds) is bool
+        or not isinstance(deadline_seconds, (int, float))
+        or not math.isfinite(float(deadline_seconds))
+        or deadline_seconds <= 0
+    ):
         raise api.APIError(
             api.ErrorCode.INVALID_REQUEST,
-            "deadline_seconds must be a positive number",
+            "deadline_seconds must be a finite positive number",
             field="deadline_seconds",
         )
-    if type(poll_interval) is bool or not isinstance(poll_interval, (int, float)) or poll_interval <= 0:
+    if (
+        type(poll_interval) is bool
+        or not isinstance(poll_interval, (int, float))
+        or not math.isfinite(float(poll_interval))
+        or poll_interval <= 0
+    ):
         raise api.APIError(
             api.ErrorCode.INVALID_REQUEST,
-            "poll_interval must be a positive number",
+            "poll_interval must be a finite positive number",
             field="poll_interval",
         )
 
