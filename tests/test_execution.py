@@ -1096,6 +1096,29 @@ class DynamicTargetExecutionTests(ExecutionFixture):
         self.assertEqual(receipt["gates"][0]["observations"]["target"],
                          "level4/attention_residual")
 
+    def test_submit_rejects_mismatched_expected_source_identity(self):
+        frozen = snapshot(self.source)
+        (self.source / "input.txt").write_text("changed before submit")
+        with self.assertRaises(api.APIError) as caught:
+            self.manager.submit(self.dynamic_request(expected_source_identity=frozen))
+        self.assertIs(caught.exception.code, api.ErrorCode.RECEIPT_STALE)
+        self.assertEqual(self.systemd.started, [])
+
+    def test_cancel_waits_while_unit_is_deactivating(self):
+        status = self.manager.submit(self.dynamic_request())
+        seen = []
+        states = iter(["active", "deactivating", "inactive"])
+
+        def _props(execution_id, *names):
+            val = next(states, "inactive")
+            seen.append(val)
+            return {"ActiveState": val}
+
+        self.systemd.properties = _props
+        cancelled = self.manager.cancel(status.execution_id)
+        self.assertEqual(cancelled.state, api.ExecutionState.CANCELLED)
+        self.assertEqual(seen[:3], ["active", "deactivating", "inactive"])
+
 
 if __name__ == "__main__":
     unittest.main()

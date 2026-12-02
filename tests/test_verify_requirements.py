@@ -252,6 +252,50 @@ class NegativeTests(RequirementFixture):
                                      config=config, registry=self.registry, store=self.store)
         self.assertFalse(result.satisfied)
 
+    def test_linked_worktree_source_selection_and_verification(self):
+        import os
+        import subprocess
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "-C", str(self.source), "init", "-q"], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.source), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.source), "commit", "-q", "-m", "init"], check=True, env=env)
+        wt = self.root / "wt-branch"
+        subprocess.run(
+            ["git", "-C", str(self.source), "worktree", "add", "-q", "-b", "wt", str(wt)],
+            check=True,
+            env=env,
+        )
+        receipt = self.engine.run("test-pack", wt, ["test"])
+        self.assertEqual(receipt["status"], "PASS")
+        run_id = receipt["runId"]
+
+        # Without --source, workspace source_root differs -> refused
+        without_source = self.verify(self.requirement(run_id=run_id))
+        self.assertFalse(without_source.satisfied)
+        self.assertTrue(any("WORKSPACE_SOURCE_MISMATCH" in f for f in without_source.failures))
+
+        # With valid linked worktree --source -> satisfied
+        with_source = self.verify(self.requirement(run_id=run_id, source=str(wt)))
+        self.assertTrue(with_source.satisfied, with_source.failures)
+        self.assertIs(with_source.status, api.GateStatus.PASS)
+
+        # Unrelated git repo rejected
+        unrelated = self.root / "unrelated"
+        unrelated.mkdir()
+        (unrelated / "input.txt").write_text("other")
+        subprocess.run(["git", "-C", str(unrelated), "init", "-q"], check=True, env=env)
+        subprocess.run(["git", "-C", str(unrelated), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(unrelated), "commit", "-q", "-m", "init"], check=True, env=env)
+        bad = self.verify(self.requirement(run_id=run_id, source=str(unrelated)))
+        self.assertFalse(bad.satisfied)
+        self.assertTrue(any("INVALID_SOURCE_WORKTREE" in f for f in bad.failures))
+
 
 if __name__ == "__main__":
     unittest.main()

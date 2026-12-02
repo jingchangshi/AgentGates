@@ -302,6 +302,21 @@ def test_device_policy_changes_the_digest(machine):
     assert base.config_digest != narrowed.config_digest
     assert base.config_digest != exclusive.config_digest
 
+
+def test_device_lock_root_is_validated_and_outside_digest(machine):
+    base = load_text(machine, minimal(machine))
+    lock_dir = machine / "shared-dev-locks"
+    with_lock = load_text(
+        machine,
+        minimal(machine) + f'\n[devices]\ndevice_lock_root = "{lock_dir}"\n',
+    )
+    assert with_lock.devices.device_lock_root == lock_dir.resolve(strict=False)
+    assert with_lock.config_digest == base.config_digest
+
+    with pytest.raises(cfg.ConfigError) as caught:
+        load_text(machine, minimal(machine) + '\n[devices]\ndevice_lock_root = "relative/locks"\n')
+    assert caught.value.field == "devices.device_lock_root"
+
 # ── file loading ─────────────────────────────────────────────────────────────
 
 def test_load_from_path(machine):
@@ -390,7 +405,8 @@ def test_execution_request_carries_only_bounded_ids_and_request_data():
     """
     fields = set(api.ExecutionRequest.model_fields)
     assert fields == {"workspace", "adapter", "gates", "request_id",
-                      "target", "candidate", "device_id"}
+                      "target", "candidate", "device_id",
+                      "source", "expected_source_identity"}
 
 
 def test_submit_cli_forwards_the_optional_device(monkeypatch, capsys, tmp_path):

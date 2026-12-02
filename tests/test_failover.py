@@ -147,11 +147,19 @@ class ClassifyFailoverTests(unittest.TestCase):
             self._status(state=api.ExecutionState.INTERRUPTED, run_id=None), None
         ).retryable)
 
-        # Source/build lock busy is NOT device-specific
-        self.assertFalse(classify_failover_eligibility(
-            self._status(run_id=None, exit_reason="RESOURCE_BUSY: resource busy: source:/repo"),
-            None,
-        ).retryable)
+        # Source/build/other non-device lock busy is NOT device-specific
+        for non_dev in (
+            "RESOURCE_BUSY: resource busy: source:/repo",
+            "RESOURCE_BUSY: resource busy: build:/repo/build",
+            "RESOURCE_BUSY: resource busy: msprof:/tmp/lock",
+            "RESOURCE_BUSY: resource busy: unknown",
+        ):
+            dec_busy = classify_failover_eligibility(
+                self._status(run_id=None, exit_reason=non_dev),
+                None,
+            )
+            self.assertFalse(dec_busy.retryable, non_dev)
+            self.assertEqual(dec_busy.classification, "non_device_resource_busy")
 
         # PASS / FAIL / STALE / INVALID_EVIDENCE / NOT_RUN
         for status_val in ("PASS", "FAIL", "STALE", "INVALID_EVIDENCE", "NOT_RUN"):
@@ -189,25 +197,81 @@ class ClassifyFailoverTests(unittest.TestCase):
             }
             self.assertFalse(classify_failover_eligibility(self._status(), receipt).retryable, cat)
 
-        # Mixed RESOURCE hints containing non-device keywords must NOT fail over
-        for detail in (
-            "disk full for device cache",
-            "venv missing for npu device",
-            "pip wheel missing on card 2",
-            "conda environment corrupt for device",
-            "Errno 28: No space left on device",
-            "No space left on device",
-        ):
-            receipt = {
+        # Mixed RESOURCE/DEVICE hints containing non-device keywords must NOT fail over
+        for cat in ("RESOURCE", "DEVICE"):
+            for detail in (
+                "disk full for device cache",
+                "venv missing for npu device",
+                "pip wheel missing on card 2",
+                "conda environment corrupt for device",
+                "Errno 28: No space left on device",
+                "No space left on device",
+                "CANN set_env.sh missing for npu",
+                "ptoas toolchain mismatch on device 2",
+                "cmake failed for npu build",
+                "torch_npu version mismatch on device 2",
+                "python ModuleNotFoundError: No module named torch_npu",
+                "ImportError: libascendcl.so missing",
+                "probe_env_error: broken probe python",
+            ):
+                receipt = {
+                    "status": "BLOCKED_ENV",
+                    "gates": [{"gateId": "npu", "status": "BLOCKED_ENV",
+                               "failures": ["CONFIG_CHECK_FAILED"],
+                               "configObservation": {"category": cat, "detail": detail},
+                               "observations": {}}],
+                }
+                dec = classify_failover_eligibility(self._status(), receipt)
+                self.assertFalse(dec.retryable, f"{cat}: {detail}")
+
+        # Missing host tool (npu-smi) is non-retryable
+        smi_missing = {
+            "status": "BLOCKED_ENV",
+            "gates": [{"gateId": "npu", "status": "BLOCKED_ENV",
+                       "failures": ["BLOCKED_EXIT_CODE: 75"],
+                       "observations": {
+                           "error": "smi tool not found: npu-smi",
+                           "errorCategory": "environment",
+                           "failoverCause": "non_device_host_tool_missing",
+                       }}],
+        }
+        dec_smi = classify_failover_eligibility(self._status(), smi_missing)
+        self.assertFalse(dec_smi.retryable)
+        self.assertEqual(dec_smi.classification, "non_device_host_tool_missing")
+
+        # active_probe_timeout is retryable while preserving timeout classification
+        active_to = {
+            "status": "BLOCKED_ENV",
+            "gates": [{"gateId": "npu", "status": "BLOCKED_ENV",
+                       "failures": ["BLOCKED_EXIT_CODE: 75"],
+                       "observations": {
+                           "error": "active probe timed out after 30s on card 2",
+                           "failoverCause": "active_probe_timeout",
+                       }}],
+        }
+        dec_ato = classify_failover_eligibility(self._status(), active_to)
+        self.assertTrue(dec_ato.retryable)
+        self.assertEqual(dec_ato.classification, "active_probe_timeout")
+
+        # Explicit numerical/test failure overrides BLOCKED_ENV / health abort
+        numeric_masked = {
+            "status": "BLOCKED_ENV",
+            "gates": [{
+                "gateId": "npu",
                 "status": "BLOCKED_ENV",
-                "gates": [{"gateId": "npu", "status": "BLOCKED_ENV",
-                           "failures": ["CONFIG_CHECK_FAILED"],
-                           "configObservation": {"category": "RESOURCE", "detail": detail},
-                           "observations": {}}],
-            }
-            dec = classify_failover_eligibility(self._status(), receipt)
-            self.assertFalse(dec.retryable, detail)
-            self.assertEqual(dec.classification, "non_device_resource_error")
+                "failures": ["BLOCKED_EXIT_CODE: 75"],
+                "observations": {
+                    "numericalFailurePreserved": True,
+                    "numericalOk": False,
+                    "testsFailed": 1,
+                    "healthMonitoring": {"abort": {"kind": "device_error", "reason": "late warning"}},
+                },
+            }],
+        }
+        dec_num = classify_failover_eligibility(self._status(), numeric_masked)
+        self.assertFalse(dec_num.retryable)
+        self.assertEqual(dec_num.classification, "fail")
+        self.assertEqual(dec_num.gate_status, "FAIL")
 
         # failoverCause values emitted by host gates classify accurately
         for cause in (
@@ -370,6 +434,26 @@ class FailoverIntegrationTests(unittest.TestCase):
 
     def test_quarantine_failover_preserves_residue_and_switches_to_next_card(self):
         repo_root = Path(__file__).resolve().parents[1]
+        fake_smi = self.root / "bin" / "fake-npu-smi"
+        fake_smi.parent.mkdir(parents=True, exist_ok=True)
+        fake_smi.write_text(
+            f"#!{PYTHON}\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['info', '-m']:\n"
+            "    print('NPU ID  Chip ID  Chip Phy-ID  Chip Name')\n"
+            "    print('2       0        2            Ascend950PR')\n"
+            "    print('3       0        3            Ascend950PR')\n"
+            "elif args[:3] == ['info', '-t', 'proc-mem']:\n"
+            "    print('NPU ID : 3')\n"
+            "    print('No process in device.')\n"
+            "elif args[:3] == ['info', '-t', 'health']:\n"
+            "    print('Health : OK')\n"
+            "else:\n"
+            "    print('OK')\n",
+            encoding="utf-8",
+        )
+        fake_smi.chmod(0o755)
         code = (
             "import json, os, sys\n"
             f"sys.path.insert(0, {str(repo_root)!r})\n"
@@ -387,6 +471,7 @@ class FailoverIntegrationTests(unittest.TestCase):
         manager, _ = self._build_manager(
             code,
             windowed=True,
+            global_devices={"smi_command": str(fake_smi)},
             ws_devices={"allowed_npu_devices": [2, 3], "default_npu_device": 2},
         )
         residue = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
@@ -405,15 +490,14 @@ class FailoverIntegrationTests(unittest.TestCase):
                 "processes": [ident],
             }), encoding="utf-8")
 
-            with patch.object(device_runtime, "device_occupancy", return_value="free"):
-                result = run_pool(
-                    manager,
-                    workspace="ws",
-                    adapter="mock-npu",
-                    gates=["mock-device"],
-                    verify=True,
-                    poll_interval=0.1,
-                )
+            result = run_pool(
+                manager,
+                workspace="ws",
+                adapter="mock-npu",
+                gates=["mock-device"],
+                verify=True,
+                poll_interval=0.1,
+            )
             self.assertEqual(result["status"], "PASS", result)
             self.assertEqual(result["selectedDeviceId"], "3")
             self.assertEqual(result["attempts"][0]["classification"], "device_quarantined")
@@ -703,6 +787,269 @@ class FailoverIntegrationTests(unittest.TestCase):
                 payload = json.loads(buf.getvalue())
                 self.assertEqual(payload["code"], "INVALID_REQUEST", args)
         self.assertEqual(manager.systemd.started, [])
+
+    def test_shared_env_error_repeated_on_two_cards_halts_failover(self):
+        code = (
+            "import json, os\n"
+            "dev = os.environ['MOCK_NPU_DEVICE_ID']\n"
+            "print(json.dumps({\n"
+            "    'device': dev,\n"
+            "    'failoverCause': 'probe_unavailable',\n"
+            "    'error': f'npu-smi info -m exited 1 on card {dev}: driver rpc failed',\n"
+            "}))\n"
+            "raise SystemExit(75)\n"
+        )
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2, 3, 4], "default_npu_device": 2},
+        )
+        res = run_pool(
+            manager,
+            workspace="ws",
+            adapter="mock-npu",
+            gates=["mock-device"],
+            poll_interval=0.1,
+        )
+        self.assertEqual(res["status"], "BLOCKED_ENV")
+        self.assertFalse(res["exhausted"])
+        self.assertTrue(res.get("sharedEnvErrorRepeated"))
+        self.assertEqual([a["deviceId"] for a in res["attempts"]], ["2", "3"])
+
+    def test_active_probe_timeout_retries_next_card_within_deadline(self):
+        code = (
+            "import json, os\n"
+            "dev = os.environ['MOCK_NPU_DEVICE_ID']\n"
+            "if dev == '2':\n"
+            "    print(json.dumps({\n"
+            "        'failoverCause': 'active_probe_timeout',\n"
+            "        'error': 'active probe timed out after 30s on card 2',\n"
+            "    }))\n"
+            "    raise SystemExit(75)\n"
+            "print(json.dumps({'ok': True, 'device': dev}))\n"
+        )
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2, 3], "default_npu_device": 2},
+        )
+        res = run_pool(
+            manager,
+            workspace="ws",
+            adapter="mock-npu",
+            gates=["mock-device"],
+            poll_interval=0.1,
+        )
+        self.assertEqual(res["status"], "PASS", res)
+        self.assertEqual(res["selectedDeviceId"], "3")
+        self.assertEqual(res["attempts"][0]["classification"], "active_probe_timeout")
+        self.assertTrue(res["attempts"][0]["retryable"])
+
+    def test_source_identity_locked_across_failover_retries(self):
+        code = (
+            "import json, os\n"
+            "dev = os.environ['MOCK_NPU_DEVICE_ID']\n"
+            "if dev == '2':\n"
+            f"    with open({str(self.source / 'model.py')!r}, 'w') as f:\n"
+            "        f.write('x = 2  # edited mid-retry!\\n')\n"
+            "    print(json.dumps({'deviceInfraCause': 'device_error', 'error': 'fault on 2'}))\n"
+            "    raise SystemExit(75)\n"
+            "print(json.dumps({'ok': True}))\n"
+        )
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2, 3], "default_npu_device": 2},
+        )
+        res = run_pool(
+            manager,
+            workspace="ws",
+            adapter="mock-npu",
+            gates=["mock-device"],
+            poll_interval=0.1,
+        )
+        self.assertEqual(res["status"], "STALE")
+        self.assertFalse(res["exhausted"])
+        self.assertEqual(len(res["attempts"]), 1)
+        self.assertEqual(len(manager.systemd.started), 1)
+        self.assertIn("SOURCE_IDENTITY_CHANGED", res["reason"])
+
+    def test_manual_keyboard_interrupt_cancels_active_worker_without_retry(self):
+        code = "import json; print(json.dumps({'ok': True}))\n"
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2, 3], "default_npu_device": 2},
+        )
+        manager.systemd.runner = None
+        with patch.object(manager, "wait", side_effect=KeyboardInterrupt("operator ctrl-c")):
+            res = run_pool(
+                manager,
+                workspace="ws",
+                adapter="mock-npu",
+                gates=["mock-device"],
+                poll_interval=0.1,
+            )
+        self.assertEqual(res["status"], "CANCELLED")
+        self.assertFalse(res["exhausted"])
+        self.assertEqual(len(manager.systemd.started), 1)
+        self.assertEqual(len(manager.systemd.stopped), 1)
+        self.assertEqual(res["attempts"][0]["state"], "CANCELLED")
+
+    def test_cli_run_pool_all_flag_expands_all_gates(self):
+        code = "import json; print(json.dumps({'ok': True}))\n"
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+        )
+        with patch("agent_gates.cli.ExecutionManager", return_value=manager):
+            from io import StringIO
+            buf = StringIO()
+            with patch("sys.stdout", buf):
+                rc = main([
+                    "run-pool",
+                    "--workspace", "ws",
+                    "--adapter", "mock-npu",
+                    "--all",
+                    "--verify-requirements",
+                    "--json",
+                ])
+        self.assertEqual(rc, 0, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(payload["gates"], ["mock-device"])
+        self.assertTrue(payload["verification"]["satisfied"])
+
+    def test_run_pool_linked_worktree_source_selection_and_rejection(self):
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "-C", str(self.source), "init", "-q"], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.source), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.source), "commit", "-q", "-m", "init"], check=True, env=env)
+        wt = self.root / "source-wt"
+        subprocess.run(
+            ["git", "-C", str(self.source), "worktree", "add", "-q", "-b", "wt-branch", str(wt)],
+            check=True,
+            env=env,
+        )
+        other_repo = self.root / "unrelated-repo"
+        other_repo.mkdir()
+        (other_repo / "model.py").write_text("x = 9\n")
+        subprocess.run(["git", "-C", str(other_repo), "init", "-q"], check=True, env=env)
+        subprocess.run(["git", "-C", str(other_repo), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(other_repo), "commit", "-q", "-m", "init"], check=True, env=env)
+        wt_link = self.root / "source-wt-link"
+        wt_link.symlink_to(wt)
+
+        code = "import json, os; print(json.dumps({'ok': True, 'cwd': os.getcwd()}))\n"
+        manager, _ = self._build_manager(
+            code,
+            windowed=False,
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+        )
+        res = run_pool(
+            manager,
+            workspace="ws",
+            adapter="mock-npu",
+            gates=["mock-device"],
+            source=str(wt),
+            verify=True,
+        )
+        self.assertEqual(res["status"], "PASS", res)
+        self.assertEqual(Path(res["source"]).resolve(), wt.resolve())
+        self.assertTrue(res["verification"]["satisfied"])
+        receipt = manager.evidence.read(res["runId"])
+        self.assertEqual(Path(receipt["source"]["root"]).resolve(), wt.resolve())
+
+        for bad_source in (str(other_repo), str(wt_link), str(self.root / "missing")):
+            with self.assertRaises(api.APIError) as caught:
+                run_pool(
+                    manager,
+                    workspace="ws",
+                    adapter="mock-npu",
+                    gates=["mock-device"],
+                    source=bad_source,
+                )
+            self.assertIs(caught.exception.code, api.ErrorCode.INVALID_REQUEST, bad_source)
+
+    def test_v1_cli_and_worker_align_configured_device_lock_root(self):
+        from agent_gates import cli as cli_mod
+        shared_locks = self.root / "shared-dev-locks"
+        shared_locks.mkdir()
+        cfg_file = self.root / "aligned_config.toml"
+        cfg_file.write_text(
+            f"schema_version = 1\n"
+            f'state_root = "{self.state_dir}"\n'
+            f'evidence_root = "{self.evidence_dir}"\n'
+            f'lock_root = "{self.lock_dir}"\n'
+            f'[adapters.mock-npu]\n'
+            f'[workspaces.ws]\n'
+            f'source_root = "{self.source}"\n'
+            f'adapters = ["mock-npu"]\n'
+            f'[worker]\n'
+            f'backend = "systemd"\n'
+            f'max_concurrent = 1\n'
+            f'python = "{PYTHON}"\n'
+            f'[devices]\n'
+            f'device_lock_root = "{shared_locks}"\n',
+            encoding="utf-8",
+        )
+        cfg = from_mapping(
+            {
+                "schema_version": 1,
+                "state_root": str(self.state_dir),
+                "evidence_root": str(self.evidence_dir),
+                "lock_root": str(self.lock_dir),
+                "adapters": {"mock-npu": {}},
+                "workspaces": {"ws": {"source_root": str(self.source), "adapters": ["mock-npu"]}},
+                "worker": {"backend": "systemd", "max_concurrent": 1, "python": PYTHON},
+                "devices": {"device_lock_root": str(shared_locks)},
+            },
+            path=cfg_file,
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_CONFIG": str(cfg_file),
+                "AGENT_GATES_ADAPTERS_ROOT": str(self.adapters_dir),
+            },
+            clear=False,
+        ):
+            os.environ.pop("AGENT_GATES_DEVICE_LOCK_ROOT", None)
+            self.assertEqual(cli_mod._configured_device_lock_root(), shared_locks.resolve())
+
+            script = self.pack / "scripts/gate.py"
+            script.write_text("import json; print(json.dumps({'ok': True}))\n", encoding="utf-8")
+            manifest = {
+                "schemaVersion": 1, "id": "mock-npu", "version": "1",
+                "files": {"scripts/gate.py": digest(script)},
+                "permissions": {"sourceWrite": False, "hostExecution": True},
+                "recipes": [{"id": "mock.run", "cwd": "source", "timeout": 30,
+                             "argv": [PYTHON, "-I", "{pack}/scripts/gate.py"]}],
+                "gates": [{"id": "mock-device", "recipeId": "mock.run",
+                           "gateType": "deterministic-test",
+                           "observationChecks": {"ok": True}}],
+            }
+            (self.pack / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            reg = Registry(self.adapters_dir)
+            mgr = ExecutionManager(cfg, registry=reg, systemd=InlineFakeSystemd(None))
+            status = mgr.submit(api.ExecutionRequest(
+                workspace="ws", adapter="mock-npu", gates=["mock-device"], device_id="2",
+            ))
+            with ResourceLock("npu:2", shared_locks):
+                with patch.dict(engine.DEVICE_ADAPTERS, {"mock-npu": "MOCK_NPU_DEVICE_ID"}, clear=False):
+                    done = worker_mod.run_execution(
+                        status.execution_id, store=mgr.store, config=cfg,
+                    )
+            self.assertEqual(done["gateStatus"], "BLOCKED_ENV")
+            rec = mgr.evidence.read(done["runId"])
+            self.assertIn("resource busy: npu:2", " ".join(rec["gates"][0]["failures"]))
 
 
 if __name__ == "__main__":

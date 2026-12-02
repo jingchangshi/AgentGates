@@ -998,6 +998,160 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         )
         self.assertTrue(dec_omit.retryable)
 
+    def test_build_route_recovers_missing_so_and_ptoas_with_no_index_without_double_patch(self):
+        # 1. Remove libhost_runtime.so and ptoas from venv, ensure real recovery with --no-index
+        so_path = (
+            self.simpler_repo / "build" / "lib" / "a5" / "onboard"
+            / "percounter" / "libhost_runtime.so"
+        )
+        orig_so = so_path.read_bytes()
+        so_path.unlink()
+
+        ptoas_pkg = self.venv_site / "ptoas"
+        shutil.rmtree(ptoas_pkg)
+        ptoas_bin = self.venv / "bin" / "ptoas"
+        ptoas_bin.unlink()
+
+        pip_trace = self.root / "pip_calls.jsonl"
+        (self.venv_site / "pip.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            f"Path({str(pip_trace)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"so_target = Path({str(so_path)!r})\n"
+            f"ptoas_pkg = Path({str(ptoas_pkg)!r})\n"
+            f"ptoas_bin = Path({str(ptoas_bin)!r})\n"
+            "if any('runtime' in a for a in sys.argv):\n"
+            "    so_target.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"    so_target.write_bytes({orig_so!r})\n"
+            "if any('ptoas-' in a and a.endswith('.whl') for a in sys.argv):\n"
+            "    ptoas_pkg.mkdir(parents=True, exist_ok=True)\n"
+            "    (ptoas_pkg / '__init__.py').write_text('__version__ = \"0.79\"\\n')\n"
+            "    ptoas_bin.write_text('#!/bin/sh\\necho \"ptoas 0.79\"\\n')\n"
+            "    ptoas_bin.chmod(0o755)\n",
+            encoding="utf-8",
+        )
+        eng = self._make_engine()
+        receipt = eng.run("ail-npu", self.source, ["ail-npu-build"], env_file=self.env_file)
+        self.assertEqual(receipt["status"], "PASS", receipt)
+        obs = receipt["gates"][0]["observations"]
+        self.assertTrue(obs["rebuiltNow"])
+        self.assertEqual(obs["simplerPatch"]["status"], "already_applied")
+        self.assertFalse(obs["simplerPatch"]["appliedNow"])
+        self.assertTrue(obs["simplerBuildVerified"])
+        self.assertTrue(obs["ptoasVerified"])
+        self.assertTrue(obs["loadedRuntimeVerified"])
+        calls = [json.loads(line) for line in pip_trace.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        for call in calls:
+            self.assertIn("--no-index", call)
+        self.assertTrue(any("--force-reinstall" in c and "--no-deps" in c for c in calls))
+
+        # 2. Idempotent repeat build does not rebuild or double-patch
+        receipt2 = eng.run("ail-npu", self.source, ["ail-npu-build"], env_file=self.env_file)
+        self.assertEqual(receipt2["status"], "PASS", receipt2)
+        obs2 = receipt2["gates"][0]["observations"]
+        self.assertFalse(obs2["rebuiltNow"])
+        self.assertEqual(obs2["simplerPatch"]["status"], "already_applied")
+        self.assertFalse(obs2["simplerPatch"]["appliedNow"])
+
+    def test_build_route_rejects_dirty_pto_isa_and_pypto_lib(self):
+        eng = self._make_engine()
+        dirty_file = self.pto_isa_repo / "dirty_untracked.txt"
+        dirty_file.write_text("dirty\n", encoding="utf-8")
+        try:
+            receipt = eng.run("ail-npu", self.source, ["ail-npu-build"], env_file=self.env_file)
+            self.assertEqual(receipt["status"], "BLOCKED_ENV")
+            self.assertIn("upstream repository must be clean", receipt["gates"][0]["configReason"])
+            self.assertIn("pto_isa", receipt["gates"][0]["configReason"])
+        finally:
+            dirty_file.unlink(missing_ok=True)
+
+    def test_smi_tool_not_found_maps_to_non_retryable_dependency(self):
+        gate_mod = _load_gate()
+        cat, err_cat, cause, _occ = gate_mod._classify_blocked_env_message("smi tool not found: npu-smi")
+        self.assertEqual(cat, "DEPENDENCY")
+        self.assertEqual(cause, "non_device_host_tool_missing")
+        exc = device_runtime.DeviceRuntimeError("smi tool not found: npu-smi", category="infra")
+        self.assertEqual(gate_mod._classify_device_runtime_cause(exc), "non_device_host_tool_missing")
+
+    def test_explicit_numerical_failure_not_masked_by_post_run_device_runtime_error(self):
+        gate_mod = _load_gate()
+        # Simulate pytest failing with numerical mismatch (1 failed) while run_host_bash_monitored
+        # raises DeviceRuntimeError (e.g. cleanup_incomplete / health abort) after child wrote log.
+        def _fake_monitored(command_script, **_kwargs):
+            # Extract pytest log path from the generated script and write a failing pytest summary
+            import re as _re
+            m = _re.search(r"tee\s+(\S+pytest_device\.log)", command_script)
+            assert m is not None, command_script
+            log_path = Path(m.group(1).strip("'\""))
+            log_path.write_text(
+                "FAILED tests/foundation/test_gdn.py - AssertionError: numerical mismatch max_abs=0.5\n"
+                "1 failed, 2 passed in 0.12s\n",
+                encoding="utf-8",
+            )
+            raise device_runtime.DeviceRuntimeError(
+                "host command finished but processes remained",
+                category="infra",
+                occupancy="quarantined",
+                completed=subprocess.CompletedProcess(args=["bash"], returncode=1, stdout="", stderr=""),
+                completed_returncode=1,
+            )
+
+        eng = self._make_engine()
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(self.smi_bin),
+                "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+            },
+            clear=False,
+        ):
+            # Call _run_npu_route directly with patched run_host_bash_monitored
+            values = {
+                "AIL_NPU_PYTHON": str(self.fake_python),
+                "AIL_NPU_CANN_SETUP": str(self.cann_setup),
+                "AIL_NPU_DEPS_DIR": str(self.deps),
+                "AIL_NPU_PTOAS_ROOT": str(self.venv),
+                "AIL_NPU_BUILD_SUBDIR": "build",
+                "AIL_NPU_EVIDENCE_DIR": str(self.evidence),
+            }
+            lease_file = self.dev_lock_dir / "npu-2.lock"
+            with patch.dict(
+                os.environ,
+                {
+                    "AIL_NPU_DEVICE_ID": "2",
+                    "AGENT_GATES_DEVICE_LEASE_PATH": str(lease_file),
+                    "AGENT_GATES_DEVICE_LEASE_RESOURCE": "npu:2",
+                    "AGENT_GATES_DEVICE_LEASE_WAIT_SECONDS": "1",
+                },
+                clear=False,
+            ), patch.object(gate_mod.device_runtime, "run_host_bash_monitored", side_effect=_fake_monitored):
+                rc, obs = gate_mod._run_npu_route("device", values, self.source, 60.0)
+        self.assertEqual(rc, 1)
+        self.assertTrue(obs["numericalFailurePreserved"])
+        self.assertFalse(obs["numericalOk"])
+        self.assertEqual(obs["testsFailed"], 1)
+        self.assertEqual(obs["failoverCause"], "numerical_failure_preserved")
+        self.assertIn("healthMonitoring", obs)
+        # Ensure failover never retries this preserved failure
+        dec = classify_failover_eligibility(
+            api.ExecutionStatus(
+                execution_id="e" * 32,
+                state=api.ExecutionState.FINISHED,
+                workspace="ws",
+                adapter="ail-npu",
+                gates=["ail-npu-device"],
+                run_id="r" * 32,
+                exit_reason="completed",
+                device_id="2",
+            ),
+            {
+                "status": "FAIL",
+                "gates": [{"gateId": "ail-npu-device", "status": "FAIL", "failures": ["EXIT_CODE: 1"], "observations": obs}],
+            },
+        )
+        self.assertFalse(dec.retryable)
+        self.assertEqual(dec.classification, "fail")
+
 
 if __name__ == "__main__":
     unittest.main()
