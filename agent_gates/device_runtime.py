@@ -831,8 +831,9 @@ def health_kind(value: object) -> str:
         return "ok"
     if token in {"WARN", "WARNING"}:
         return "warning"
+    if token == "ALARM":
+        return "alarm"
     if token in {
-        "ALARM",
         "ERROR", "FAULT", "FAULTY", "FAIL", "FAILED", "OFFLINE", "DOWN",
         "CRITICAL", "UNHEALTHY", "ABNORMAL", "NOT_OK", "NOTOK",
     }:

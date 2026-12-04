@@ -9,15 +9,19 @@ single physical device.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import math
+from pathlib import Path
 import re
 import signal
+import tempfile
 import threading
 import time
 
 from . import api_types as api
+from . import locking
 from .config import ConfigError
-from .device_probe import run_passive_probe, validate_probe_environment
+from .device_probe import run_active_probe, run_passive_probe, validate_probe_environment
 from .docker_quarantine import QUARANTINED_GATES
 from .execution import ExecutionManager, _terminal
 from .manifest import ManifestError
@@ -488,6 +492,7 @@ def run_pool(
     verify: bool = False,
     device_lock_root=None,
     passive_probe_fn=None,
+    active_probe_fn=None,
     time_mod=None,
 ) -> dict:
     """Execute one request across a finite authorized device pool with bounded failover."""
@@ -626,13 +631,17 @@ def run_pool(
                 and probe_cfg.enabled
             ):
                 l0_runner = passive_probe_fn or run_passive_probe
-                l0_result = l0_runner(
-                    device_id,
-                    config=manager.config,
-                    workspace_id=workspace,
-                    device_lock_root=device_lock_root,
-                    timeout=min(5.0, max(0.5, remaining)),
-                )
+                l0_kwargs = {
+                    "config": manager.config,
+                    "workspace_id": workspace,
+                    "device_lock_root": device_lock_root,
+                    "timeout": min(5.0, max(0.5, remaining)),
+                }
+                if "allow_alarm_for_active" in inspect.signature(l0_runner).parameters:
+                    l0_kwargs["allow_alarm_for_active"] = bool(
+                        probe_cfg is not None and probe_cfg.enabled
+                    )
+                l0_result = l0_runner(device_id, **l0_kwargs)
                 if not l0_result.get("ok"):
                     l0_class = str(l0_result.get("classification") or "device_unavailable")
                     l0_reason = str(l0_result.get("error") or "L0 passive probe failed")
@@ -693,6 +702,89 @@ def run_pool(
                             }
                         seen_shared_env_errors.add(shared_key)
                     continue
+
+                if l0_result.get("requiresActiveProbe"):
+                    dev_lock_dir = (
+                        device_lock_root
+                        or manager.config.devices.device_lock_root
+                        or locking.device_lock_root()
+                    )
+                    l1_runner = active_probe_fn or run_active_probe
+                    try:
+                        with locking.ResourceLock(f"npu:{device_id}", root=dev_lock_dir, timeout=0.0) as lock, \
+                             tempfile.TemporaryDirectory(prefix="agent-gates-failover-probe-") as probe_tmp:
+                            l1_res = l1_runner(
+                                device_id,
+                                probe_config=probe_cfg,
+                                lease_info={
+                                    "resource": lock.resource,
+                                    "path": str(lock.path),
+                                    "reusedForGate": False,
+                                    "heldAcrossGate": False,
+                                },
+                                remaining_deadline=remaining,
+                                artifacts_dir=Path(probe_tmp),
+                                device_model=l0_result.get("deviceModel"),
+                                config=manager.config,
+                            )
+                    except locking.LockBusy as exc:
+                        attempts.append({
+                            "attemptIndex": index,
+                            "executionId": None,
+                            "runId": None,
+                            "deviceId": device_id,
+                            "state": "BLOCKED_ENV",
+                            "gateStatus": "BLOCKED_ENV",
+                            "receiptPath": None,
+                            "retryable": True,
+                            "classification": "device_lease_busy",
+                            "reason": str(exc),
+                            "passiveProbe": l0_result,
+                        })
+                        continue
+
+                    if l1_res.get("status") != "PASS":
+                        l1_class = str(l1_res.get("failureClassification") or "device_error")
+                        l1_reason = str(l1_res.get("error") or "active compute probe failed on Alarm card")
+                        attempts.append({
+                            "attemptIndex": index,
+                            "executionId": None,
+                            "runId": None,
+                            "deviceId": device_id,
+                            "state": "BLOCKED_ENV",
+                            "gateStatus": "BLOCKED_ENV",
+                            "receiptPath": None,
+                            "retryable": True,
+                            "classification": l1_class,
+                            "reason": l1_reason,
+                            "passiveProbe": l0_result,
+                            "activeDeviceProbe": l1_res,
+                        })
+                        if _is_shared_software_env_failure(l1_class, l1_reason):
+                            shared_key = (l1_class, _normalize_shared_env_reason(l1_reason))
+                            if shared_key in seen_shared_env_errors:
+                                return {
+                                    "status": "BLOCKED_ENV",
+                                    "workspace": workspace,
+                                    "adapter": adapter,
+                                    "gates": list(selected_gates),
+                                    "source": str(effective_source),
+                                    "selectedDeviceId": None,
+                                    "executionId": None,
+                                    "runId": None,
+                                    "receiptPath": None,
+                                    "candidatePool": [c for c in candidates if c is not None],
+                                    "attempts": attempts,
+                                    "exhausted": False,
+                                    "deadlineExceeded": False,
+                                    "sharedEnvErrorRepeated": True,
+                                    "reason": (
+                                        f"identical shared software/environment error repeated across cards "
+                                        f"({l1_class}): {l1_reason}"
+                                    ),
+                                }
+                            seen_shared_env_errors.add(shared_key)
+                        continue
 
                 remaining = deadline - clock.monotonic()
                 if remaining <= 0:

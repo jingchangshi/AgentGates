@@ -13,8 +13,6 @@ import time
 import unittest
 from unittest.mock import patch
 
-import pytest
-
 from agent_gates import api_types as api
 from agent_gates import config as cfg_mod
 from agent_gates import device_probe, device_runtime, engine
@@ -1235,15 +1233,16 @@ class ActiveProbeIntegrationTests(unittest.TestCase):
             self.assertEqual(rc_d, 2)
             self.assertEqual(json.loads(buf_d.getvalue())["code"], "CONFIG_INVALID")
 
-    def test_l0_passive_probe_fails_closed_on_alarm_without_proc_mem_or_bare_info(self):
-        self.assertEqual(device_runtime.health_kind("Alarm"), "fatal")
+    def test_l0_passive_probe_fails_closed_on_hard_fatal_without_proc_mem_or_bare_info(self):
+        self.assertEqual(device_runtime.health_kind("Alarm"), "alarm")
         self.assertEqual(device_runtime.health_kind("Warning"), "warning")
+        self.assertEqual(device_runtime.health_kind("ERROR"), "fatal")
 
-        smi_trace = self.root / "alarm_smi_trace.log"
+        smi_trace = self.root / "fatal_smi_trace.log"
         smi = _make_fake_smi(
-            self.root / "fake-alarm-smi",
+            self.root / "fake-fatal-smi",
             models={"2": "Ascend950PR"},
-            health={"2": "Alarm\n\tError Code                     : 8C4BA00C"},
+            health={"2": "ERROR"},
             trace_file=smi_trace,
         )
         manager, cfg = self._build_env(
@@ -1259,32 +1258,102 @@ class ActiveProbeIntegrationTests(unittest.TestCase):
                 workspace_id="ws",
                 config=cfg,
                 device_lock_root=self.device_lock_dir,
+                allow_alarm_for_active=True,
             )
         self.assertFalse(l0["ok"])
         self.assertEqual(l0["status"], "BLOCKED_ENV")
         self.assertEqual(l0["classification"], "device_error")
-        self.assertEqual(l0["health"], "Alarm")
+        self.assertEqual(l0["health"], "ERROR")
         self.assertEqual(l0["healthKind"], "fatal")
+        self.assertFalse(l0["requiresActiveProbe"])
         self.assertTrue(l0["retryable"])
         mock_active.assert_not_called()
         calls = smi_trace.read_text(encoding="utf-8").splitlines()
         self.assertEqual(calls, ["info -m", "info -t health -i 2"])
         self.assertFalse(any("proc-mem" in c or c == "info" for c in calls))
 
+    def test_alarm_requires_active_probe_and_run_pool_selects_working_card(self):
         from io import StringIO
-        smi_trace.unlink()
-        with patch("agent_gates.cli.ExecutionManager", return_value=manager):
-            buf = StringIO()
-            with patch("sys.stdout", buf):
-                rc = cli_main(["probe-devices", "--workspace", "ws", "--adapter", "mock-npu", "--json"])
-        self.assertEqual(rc, 1, buf.getvalue())
-        out = json.loads(buf.getvalue())
-        self.assertEqual(out["status"], "BLOCKED_ENV")
-        self.assertEqual(out["devices"][0]["passiveProbe"]["classification"], "device_error")
-        self.assertEqual(
-            smi_trace.read_text(encoding="utf-8").splitlines(),
-            ["info -m", "info -t health -i 2"],
+
+        smi_trace = self.root / "alarm_smi_trace.log"
+        smi = _make_fake_smi(
+            self.root / "fake-alarm-smi",
+            models={"2": "Ascend950PR", "3": "Ascend950PR"},
+            health={
+                "2": "Alarm\n\tError Code                     : 8C4BA00C",
+                "3": "Alarm\n\tError Code                     : 8C4BA00C",
+            },
+            trace_file=smi_trace,
         )
+        env_paths = _install_fake_torch_env(
+            self.root,
+            available_devices=("2", "3"),
+            numerical_bad_devices=("2",),
+        )
+        manager, cfg = self._build_env(
+            gate_code="import json; print(json.dumps({'ok': True}))\n",
+            windowed=False,
+            smi_path=smi,
+            ws_devices={"allowed_npu_devices": [2, 3], "default_npu_device": 2},
+            probe_cfg={
+                "enabled": True,
+                "cann_setup": str(env_paths["cann_setup"]),
+                "conda_sh": str(env_paths["conda_sh"]),
+                "conda_env": env_paths["conda_env"],
+                "python": str(env_paths["python"]),
+            },
+        )
+
+        # 1. Passive-only L0 fails closed on Alarm, flagging requiresActiveProbe=True
+        l0_passive = device_probe.run_passive_probe(
+            "2",
+            workspace_id="ws",
+            config=cfg,
+            device_lock_root=self.device_lock_dir,
+            allow_alarm_for_active=False,
+        )
+        self.assertFalse(l0_passive["ok"])
+        self.assertEqual(l0_passive["status"], "BLOCKED_ENV")
+        self.assertEqual(l0_passive["classification"], "alarm_requires_active_probe")
+        self.assertTrue(l0_passive["requiresActiveProbe"])
+        self.assertTrue(l0_passive["retryable"])
+
+        # 2. Passive-only probe-devices blocks Alarm without calling active probe
+        smi_trace.unlink()
+        with patch("agent_gates.cli.ExecutionManager", return_value=manager), \
+             patch.object(device_probe, "run_active_probe") as mock_active:
+            buf_p = StringIO()
+            with patch("sys.stdout", buf_p):
+                rc_p = cli_main(["probe-devices", "--workspace", "ws", "--adapter", "mock-npu", "--json"])
+        self.assertEqual(rc_p, 1, buf_p.getvalue())
+        out_p = json.loads(buf_p.getvalue())
+        self.assertEqual(out_p["status"], "BLOCKED_ENV")
+        self.assertEqual(out_p["availableDevices"], [])
+        self.assertEqual(out_p["devices"][0]["passiveProbe"]["classification"], "alarm_requires_active_probe")
+        mock_active.assert_not_called()
+
+        # 3. Active probe-devices confirms usability via real L1 compute: card 2 fails L1 (BLOCKED_ENV), card 3 passes L1
+        with patch("agent_gates.cli.ExecutionManager", return_value=manager):
+            buf_a = StringIO()
+            with patch("sys.stdout", buf_a):
+                rc_a = cli_main(["probe-devices", "--workspace", "ws", "--adapter", "mock-npu", "--active", "--json"])
+        self.assertEqual(rc_a, 1, buf_a.getvalue())
+        out_a = json.loads(buf_a.getvalue())
+        self.assertEqual(out_a["availableDevices"], ["3"])
+        dev2, dev3 = out_a["devices"]
+        self.assertEqual(dev2["passiveProbe"]["classification"], "alarm_pending_active_probe")
+        self.assertEqual(dev2["activeDeviceProbe"]["status"], "BLOCKED_ENV")
+        self.assertEqual(dev3["passiveProbe"]["classification"], "alarm_pending_active_probe")
+        self.assertEqual(dev3["status"], "PASS")
+
+        # 4. run_pool verifies card 2 L1 -> fails over to card 3 -> passes
+        res = run_pool(manager, workspace="ws", adapter="mock-npu", gates=["mock-device"], verify=True)
+        self.assertEqual(res["status"], "PASS", res)
+        self.assertEqual(res["selectedDeviceId"], "3")
+        self.assertEqual([a["deviceId"] for a in res["attempts"]], ["2", "3"])
+        self.assertEqual(res["attempts"][0]["state"], "BLOCKED_ENV")
+        self.assertEqual(res["attempts"][1]["state"], "FINISHED")
+        self.assertEqual(res["attempts"][1]["gateStatus"], "PASS")
 
 
 if __name__ == "__main__":

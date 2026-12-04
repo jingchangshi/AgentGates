@@ -120,6 +120,7 @@ def run_passive_probe(
     timeout: float = 5.0,
     smi_runner: Callable[[list[str], float], dict] | None = None,
     lease_check_fn: Callable[[Path, bool], bool] | None = None,
+    allow_alarm_for_active: bool = False,
 ) -> dict[str, Any]:
     """Run L0 read-only passive probe for one physical NPU card."""
     started = time.monotonic()
@@ -134,6 +135,7 @@ def run_passive_probe(
             "deviceModel": None,
             "health": None,
             "healthKind": "unavailable",
+            "requiresActiveProbe": False,
             "occupancy": "unknown",
             "processes": [],
             "policyCompliant": False,
@@ -183,6 +185,7 @@ def run_passive_probe(
         "deviceModel": None,
         "health": None,
         "healthKind": "unavailable",
+        "requiresActiveProbe": False,
         "occupancy": "unknown",
         "processes": [],
         "policyCompliant": False,
@@ -255,13 +258,14 @@ def run_passive_probe(
         base["healthKind"] = health.get("healthKind")
         h_kind = str(health.get("healthKind") or "").strip().lower()
         h_val = str(health.get("healthValue") or "").strip().upper()
-        is_fatal_health = h_kind in {"fatal", "alarm"} or h_val == "ALARM"
-        if not health.get("ok") or is_fatal_health:
+        is_hard_fatal = h_kind == "fatal"
+        is_alarm = h_kind == "alarm" or h_val == "ALARM"
+        if not health.get("ok") or is_hard_fatal:
             err = str(
                 health.get("error")
                 or f"device health reports {health.get('healthValue')!r} for NPU {npu_id}"
             )
-            classification = "device_error" if is_fatal_health else "probe_unavailable"
+            classification = "device_error" if is_hard_fatal else "probe_unavailable"
             base.update(
                 classification=classification,
                 retryable=True,
@@ -269,6 +273,8 @@ def run_passive_probe(
                 elapsedSeconds=round(time.monotonic() - started, 3),
             )
             return base
+        if is_alarm:
+            base["requiresActiveProbe"] = True
 
         proc_res = device_runtime.probe_device_processes(npu_id, timeout, smi_runner=smi_runner)
         if not proc_res.get("ok"):
@@ -310,10 +316,24 @@ def run_passive_probe(
         )
         return base
 
+    if base["requiresActiveProbe"] and not allow_alarm_for_active:
+        base.update(
+            ok=False,
+            status="BLOCKED_ENV",
+            classification="alarm_requires_active_probe",
+            retryable=True,
+            error=(
+                f"device health reports {base['health']!r} for NPU {npu_id}; "
+                "active compute probe required to confirm usability"
+            ),
+            elapsedSeconds=round(time.monotonic() - started, 3),
+        )
+        return base
+
     base.update(
         ok=True,
         status="PASS",
-        classification="pass",
+        classification="alarm_pending_active_probe" if base["requiresActiveProbe"] else "pass",
         retryable=False,
         error=None,
         elapsedSeconds=round(time.monotonic() - started, 3),
@@ -821,6 +841,7 @@ def probe_devices(
                 workspace_id=workspace_id,
                 device_lock_root=dev_lock_dir,
                 timeout=l0_timeout,
+                allow_alarm_for_active=bool(active),
             )
             entry: dict[str, Any] = {
                 "deviceId": dev,
