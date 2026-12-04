@@ -1355,6 +1355,41 @@ class ActiveProbeIntegrationTests(unittest.TestCase):
         self.assertEqual(res["attempts"][1]["state"], "FINISHED")
         self.assertEqual(res["attempts"][1]["gateStatus"], "PASS")
 
+    def test_standalone_windowed_adapter_runs_engine_active_probe_and_releases_lock(self):
+        smi = _make_fake_smi(self.root / "fake-smi", models={"2": "Ascend950PR"}, health={"2": "OK"})
+        env_paths = _install_fake_torch_env(self.root, available_devices=("2",))
+        standalone_code = (
+            "import fcntl, json, os, datetime\n"
+            "path = os.environ['AGENT_GATES_DEVICE_LEASE_PATH']\n"
+            "res = os.environ['AGENT_GATES_DEVICE_LEASE_RESOURCE']\n"
+            "fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
+            "win = {'resource': res, 'path': path, 'startedAt': now(), 'waited': 0.0,\n"
+            "       'occupancy': 'free', 'heldSeconds': 0.01, 'releasedAt': now()}\n"
+            "os.close(fd)\n"
+            "print(json.dumps({'ok': True, 'deviceWindow': win}))\n"
+        )
+        mgr, _ = self._build_env(
+            gate_code=standalone_code,
+            windowed=True,
+            smi_path=smi,
+            ws_devices={"allowed_npu_devices": [2], "default_npu_device": 2},
+            probe_cfg={
+                "enabled": True,
+                "cann_setup": str(env_paths["cann_setup"]),
+                "conda_sh": str(env_paths["conda_sh"]),
+                "conda_env": env_paths["conda_env"],
+                "python": str(env_paths["python"]),
+            },
+        )
+        res = run_pool(mgr, workspace="ws", adapter="mock-npu", gates=["mock-device"], verify=True)
+        self.assertEqual(res["status"], "PASS", res)
+        rec = mgr.evidence.read(res["runId"])
+        self.assertEqual(rec["activeDeviceProbe"]["status"], "PASS")
+        self.assertFalse(rec["activeDeviceProbe"]["lease"]["heldAcrossGate"])
+        self.assertEqual(rec["gates"][0]["deviceWindow"]["resource"], "npu:2")
+
 
 if __name__ == "__main__":
     unittest.main()

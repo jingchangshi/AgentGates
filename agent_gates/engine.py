@@ -14,7 +14,7 @@ from .docker_quarantine import is_quarantined_recipe, quarantine_reason
 from .evidence import EvidenceStore, aggregate
 from .executor import execute, executable_identity, file_reference, now
 from . import machine_env
-from .locking import acquire, device_lock_root as shared_device_lock_root, lock_path
+from .locking import LockBusy, ResourceLock, acquire, device_lock_root as shared_device_lock_root, lock_path
 from .manifest import Manifest, ManifestError, SHA256, strict_json
 from .registry import Registry
 from .source_identity import snapshot, source_root
@@ -97,6 +97,20 @@ CONFIG_CATEGORIES = frozenset({"CONFIG", "DEPENDENCY", "DEVICE", "RESOURCE",
 # configuration hash stays identical. Values are never written to a receipt.
 EXECUTION_ENV = ("PATH", "PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_LIBRARY_PATH",
                  "HOME", "SHELL", "AGENT_GATES_DEVICE_LOCK_ROOT")
+
+
+def _adapter_handles_window_active_probe(manifest: Manifest) -> bool:
+    """Return True if an adapter's own windowed gate runs L1 active probe via device_runtime."""
+    pack_root = manifest.path.parent
+    for rel_path in manifest.files:
+        candidate = pack_root / rel_path
+        try:
+            text = candidate.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "device_runtime" in text or device_probe.ACTIVE_PROBE_CONFIG_PATH_ENV in text:
+            return True
+    return False
 
 
 def _tail_text(reference, limit=65536):
@@ -857,7 +871,10 @@ class Engine:
             and "authorizedDeviceId" in receipt
         )
         probe_dir = directory / gate["gateId"] / "probe"
-        if probe_enabled and window_recipe is None:
+        window_handles_probe = bool(
+            window_recipe is not None and _adapter_handles_window_active_probe(manifest)
+        )
+        if probe_enabled and not window_handles_probe:
             dev_id = receipt["authorizedDeviceId"]
             dev_root = device_root if device_root is not None else self._device_root()
             lease_res = f"npu:{dev_id}"
@@ -867,18 +884,41 @@ class Engine:
                 if deadline_epoch is not None
                 else None
             )
-            probe_res = device_probe.run_active_probe(
-                dev_id,
-                probe_config=probe_config,
-                lease_info={
-                    "resource": lease_res,
-                    "path": lease_file,
-                    "reusedForGate": True,
-                    "heldAcrossGate": True,
-                },
-                remaining_deadline=rem,
-                artifacts_dir=probe_dir,
-            )
+            if window_recipe is None:
+                probe_res = device_probe.run_active_probe(
+                    dev_id,
+                    probe_config=probe_config,
+                    lease_info={
+                        "resource": lease_res,
+                        "path": lease_file,
+                        "reusedForGate": True,
+                        "heldAcrossGate": True,
+                    },
+                    remaining_deadline=rem,
+                    artifacts_dir=probe_dir,
+                )
+            else:
+                try:
+                    with ResourceLock(lease_res, root=dev_root, timeout=float(window_recipe.device_window)) as probe_lock:
+                        probe_res = device_probe.run_active_probe(
+                            dev_id,
+                            probe_config=probe_config,
+                            lease_info={
+                                "resource": probe_lock.resource,
+                                "path": str(probe_lock.path),
+                                "reusedForGate": False,
+                                "heldAcrossGate": False,
+                            },
+                            remaining_deadline=rem,
+                            artifacts_dir=probe_dir,
+                        )
+                except LockBusy as exc:
+                    gate.update(
+                        status="BLOCKED_ENV",
+                        failures=["ACTIVE_PROBE_FAILED: device_lease_busy"],
+                        configReason=str(exc)[:REASON_LIMIT],
+                    )
+                    return
             gate["activeDeviceProbe"] = probe_res
             receipt["activeDeviceProbe"] = probe_res
             if probe_res.get("status") != "PASS":
@@ -902,7 +942,7 @@ class Engine:
             recipe_env.update({DEVICE_LEASE_PATH: lease["path"],
                                DEVICE_LEASE_RESOURCE: lease["resource"],
                                DEVICE_LEASE_WAIT: repr(float(window_recipe.device_window))})
-            if probe_enabled:
+            if probe_enabled and window_handles_probe:
                 probe_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                 cfg_file = probe_dir / "probe_config.json"
                 cfg_file.write_text(
@@ -918,7 +958,7 @@ class Engine:
                           log_dir=directory / gate["gateId"] / "recipe", lease_fds=lease_fds)
         gate["process"] = process
         gate.update(evaluate(process, gate["checks"]))
-        if probe_enabled and window_recipe is not None:
+        if probe_enabled and window_handles_probe:
             probe_result_file = probe_dir / "probe_result.json"
             if probe_result_file.is_file():
                 try:
