@@ -87,15 +87,36 @@ class AilNpuManifestAndParityTests(unittest.TestCase):
                 "ail-npu-e2e",
                 "ail-npu-megakernel",
                 "ail-npu-gdn",
+                "ail-npu-model",
+                "ail-npu-model-regression",
+                "ail-npu-model-perf",
             },
         )
         self.assertFalse(manifest.resolve_recipe("ail-npu.cpu", ROOT).uses_device)
         self.assertFalse(manifest.resolve_recipe("ail-npu.build", ROOT).uses_device)
-        for rid in ("ail-npu.device", "ail-npu.e2e", "ail-npu.megakernel", "ail-npu.gdn"):
+        for rid in (
+            "ail-npu.device",
+            "ail-npu.e2e",
+            "ail-npu.megakernel",
+            "ail-npu.gdn",
+            "ail-npu.model",
+            "ail-npu.model-regression",
+            "ail-npu.model-perf",
+        ):
             rec = manifest.resolve_recipe(rid, ROOT)
             self.assertTrue(rec.uses_device, rid)
             self.assertEqual(rec.device_window, 60.0, rid)
             self.assertIn(75, rec.blocked_exit_codes, rid)
+
+        model_rec = manifest.resolve_recipe("ail-npu.model", ROOT)
+        self.assertEqual(model_rec.timeout, 1800.0)
+        self.assertEqual(model_rec.argv[model_rec.argv.index("--timeout") + 1], "1680")
+        model_reg_rec = manifest.resolve_recipe("ail-npu.model-regression", ROOT)
+        self.assertEqual(model_reg_rec.timeout, 3600.0)
+        self.assertEqual(model_reg_rec.argv[model_reg_rec.argv.index("--timeout") + 1], "3480")
+        model_perf_rec = manifest.resolve_recipe("ail-npu.model-perf", ROOT)
+        self.assertEqual(model_perf_rec.timeout, 3600.0)
+        self.assertEqual(model_perf_rec.argv[model_perf_rec.argv.index("--timeout") + 1], "3480")
 
         mk_rec = manifest.resolve_recipe("ail-npu.megakernel", ROOT)
         self.assertEqual(mk_rec.timeout, 1800.0)
@@ -1520,6 +1541,125 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
             obs_mk2_fail = next(g for g in rec_mk2_fail["gates"] if g["gateId"] == "ail-npu-megakernel")["observations"]
             self.assertFalse(obs_mk2_fail["probePassed"])
             self.assertFalse(obs_mk2_fail["exitCodeZero"])
+
+    def test_cpu_route_passes_deps_weights_runs_p2_and_rejects_skips(self):
+        weights_dir = self.root / ".ail_weights" / "qwen3_8_27b"
+        weights_dir.mkdir(parents=True, exist_ok=True)
+        (self.source / "tests" / "p2").mkdir(parents=True, exist_ok=True)
+        (self.source / "tests" / "e2e" / "p2").mkdir(parents=True, exist_ok=True)
+
+        orig_pytest = (self.venv_site / "pytest.py").read_text(encoding="utf-8")
+        (self.venv_site / "pytest.py").write_text(
+            orig_pytest
+            + "\nif log:\n"
+            + "    with open(log, 'a') as f:\n"
+            + "        f.write(json.dumps({\n"
+            + "            'cmd': 'pytest_env',\n"
+            + "            'AIL_DEPS_DIR': os.environ.get('AIL_DEPS_DIR'),\n"
+            + "            'AIL_GDN_WEIGHTS_DIR': os.environ.get('AIL_GDN_WEIGHTS_DIR'),\n"
+            + "            'AIL_WEIGHTS_DIR': os.environ.get('AIL_WEIGHTS_DIR'),\n"
+            + "        }) + '\\n')\n",
+            encoding="utf-8",
+        )
+        trace_file = self.root / "cpu_p2_trace.jsonl"
+        eng = self._make_engine()
+        with patch.dict(os.environ, {"AIL_TEST_TRACE_FILE": str(trace_file)}, clear=False):
+            rec = eng.run("ail-npu", self.source, ["ail-npu-cpu"], env_file=self.env_file)
+        self.assertEqual(rec["status"], "PASS", rec)
+        events = [json.loads(line) for line in trace_file.read_text().splitlines()]
+        pt_ev = next(e for e in events if e["cmd"] == "pytest")
+        self.assertIn("tests/p2", pt_ev["argv"])
+        self.assertIn("tests/e2e/p2", pt_ev["argv"])
+        self.assertIn("not npu", pt_ev["argv"])
+        env_ev = next(e for e in events if e["cmd"] == "pytest_env")
+        self.assertEqual(env_ev["AIL_DEPS_DIR"], str(self.deps.resolve()))
+        self.assertEqual(env_ev["AIL_GDN_WEIGHTS_DIR"], str(weights_dir.resolve()))
+        self.assertEqual(env_ev["AIL_WEIGHTS_DIR"], str(weights_dir.resolve()))
+
+        # Any skipped CPU test must fail ail-npu-cpu (testsSkipped: 0)
+        (self.venv_site / "pytest.py").write_text(
+            "print('4 passed, 1 skipped in 0.01s')\n",
+            encoding="utf-8",
+        )
+        rec_skip = eng.run("ail-npu", self.source, ["ail-npu-cpu"], env_file=self.env_file)
+        self.assertEqual(rec_skip["status"], "FAIL", rec_skip)
+        obs_skip = next(g for g in rec_skip["gates"] if g["gateId"] == "ail-npu-cpu")["observations"]
+        self.assertEqual(obs_skip["testsSkipped"], 1)
+
+    def test_model_route_blocks_missing_weights_and_passes_smoke_regression_perf(self):
+        eng = self._make_engine()
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(self.smi_bin),
+                "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+            },
+            clear=False,
+        ):
+            # 1. Missing 64L weights must block cleanly with BLOCKED_ENV (exit 75)
+            rec_missing = eng.run("ail-npu", self.source, ["ail-npu-model"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_missing["status"], "BLOCKED_ENV", rec_missing)
+
+            # 2. Populate full 64L weights directory + fake p2_perf scripts & p2 tests
+            weights_dir = self.root / ".ail_weights" / "qwen3_8_27b"
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "p2_1_text_inventory_manifest.json",
+                "embed_tokens.pt",
+                "final_norm.pt",
+                "lm_head.pt",
+                "linear_attn_layer0.pt",
+                "layer0_norms.pt",
+                "layer0_mlp.pt",
+            ):
+                (weights_dir / fname).write_text("{}", encoding="utf-8")
+            for idx in range(1, 64):
+                (weights_dir / f"layer{idx}.pt").write_text("{}", encoding="utf-8")
+
+            (self.source / "tests" / "p2").mkdir(parents=True, exist_ok=True)
+            (self.source / "tests" / "p2" / "test_p2_perf_r0_cpu.py").write_text("# cpu\n", encoding="utf-8")
+            (self.source / "tests" / "p2" / "test_decoder_layers_real_a5.py").write_text("# dec\n", encoding="utf-8")
+            (self.source / "tests" / "p2" / "test_qwen3_8_full_a5.py").write_text("# full\n", encoding="utf-8")
+            perf_dir = self.source / "experiments" / "p2_perf"
+            perf_dir.mkdir(parents=True, exist_ok=True)
+            (self.source / "experiments" / "__init__.py").write_text("", encoding="utf-8")
+            (perf_dir / "__init__.py").write_text("", encoding="utf-8")
+            (perf_dir / "bench_baseline.py").write_text(
+                "import argparse, json\nfrom pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--mode', default='smoke')\n"
+                "p.add_argument('--evidence-dir')\n"
+                "p.add_argument('--json-out', required=True)\n"
+                "a = p.parse_args()\n"
+                "Path(a.json_out).write_text(json.dumps({'passed': True, 'mode': a.mode}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            (perf_dir / "bench_components.py").write_text(
+                "import argparse, json\nfrom pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--evidence-dir')\n"
+                "p.add_argument('--json-out', required=True)\n"
+                "a = p.parse_args()\n"
+                "Path(a.json_out).write_text(json.dumps({'passed': True, 'status': 'PASS'}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            rec_smoke = eng.run("ail-npu", self.source, ["ail-npu-model"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_smoke["status"], "PASS", rec_smoke)
+            obs_smoke = next(g for g in rec_smoke["gates"] if g["gateId"] == "ail-npu-model")["observations"]
+            self.assertEqual(obs_smoke["modelMode"], "smoke")
+            self.assertTrue(obs_smoke["probePassed"])
+
+            rec_reg = eng.run("ail-npu", self.source, ["ail-npu-model-regression"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_reg["status"], "PASS", rec_reg)
+            obs_reg = next(g for g in rec_reg["gates"] if g["gateId"] == "ail-npu-model-regression")["observations"]
+            self.assertEqual(obs_reg["modelMode"], "regression")
+
+            rec_perf = eng.run("ail-npu", self.source, ["ail-npu-model-perf"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_perf["status"], "PASS", rec_perf)
+            obs_perf = next(g for g in rec_perf["gates"] if g["gateId"] == "ail-npu-model-perf")["observations"]
+            self.assertEqual(obs_perf["modelMode"], "perf")
+            self.assertTrue(obs_perf["probePassed"])
 
 
 if __name__ == "__main__":
