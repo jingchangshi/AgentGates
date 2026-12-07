@@ -1281,6 +1281,8 @@ def _anti_shadowing_exports_bash(
         "set -euo pipefail",
         "export PYTHONNOUSERSITE=1",
         "export PYTHONDONTWRITEBYTECODE=1",
+        'export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"',
+        'export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"',
         "set +u",
         f"source {shlex.quote(str(cann_setup))}",
         "set -u",
