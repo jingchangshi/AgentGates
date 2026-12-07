@@ -1771,47 +1771,93 @@ def _resolve_model_targets(source_root: Path, model_mode: str) -> tuple[list[str
         raise BridgeError(f"Unsupported --model-mode {model_mode!r}", config_category="CONFIG")
     pytest_targets: list[str] = []
     if model_mode == "regression":
-        for rel in MODEL_REGRESSION_TEST_FILES:
-            if (source_root / rel).is_file():
-                pytest_targets.append(rel)
+        missing_reg = [
+            rel for rel in MODEL_REGRESSION_TEST_FILES if not (source_root / rel).is_file()
+        ]
+        if missing_reg:
+            raise BridgeError(
+                f"Model regression missing required test file(s): {', '.join(missing_reg)}",
+                config_category="CONFIG",
+            )
+        pytest_targets.extend(MODEL_REGRESSION_TEST_FILES)
         p2_dir = source_root / "tests" / "p2"
         if p2_dir.is_dir():
             for p in sorted(p2_dir.glob("test_p2_perf_*.py")):
                 rel = p.relative_to(source_root).as_posix()
                 if rel not in pytest_targets:
                     pytest_targets.append(rel)
-        if not pytest_targets:
-            pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
         return pytest_targets, []
+
+    runner_modules: list[str] = []
+    if model_mode == "smoke":
+        has_smoke_runner = (source_root / "experiments" / "p2_perf" / "bench_model_smoke.py").is_file()
+        has_full_a5 = (source_root / "tests" / "p2" / "test_qwen3_8_full_a5.py").is_file()
+        if not has_smoke_runner and not has_full_a5:
+            raise BridgeError(
+                "Model smoke requires experiments/p2_perf/bench_model_smoke.py or "
+                "tests/p2/test_qwen3_8_full_a5.py",
+                config_category="CONFIG",
+            )
+        if has_smoke_runner:
+            runner_modules.append("experiments.p2_perf.bench_model_smoke")
+            if (source_root / "tests" / "p2" / "test_p2_perf_r0_cpu.py").is_file():
+                pytest_targets.append("tests/p2/test_p2_perf_r0_cpu.py")
+            elif has_full_a5:
+                pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
+            else:
+                p2_dir = source_root / "tests" / "p2"
+                extra_p2 = sorted(p2_dir.glob("test_p2_perf_*.py")) if p2_dir.is_dir() else []
+                if extra_p2:
+                    pytest_targets.append(extra_p2[0].relative_to(source_root).as_posix())
+                else:
+                    raise BridgeError(
+                        "Model smoke requires tests/p2/test_p2_perf_r0_cpu.py or "
+                        "tests/p2/test_qwen3_8_full_a5.py",
+                        config_category="CONFIG",
+                    )
+        else:
+            pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
+        return pytest_targets, runner_modules
+
+    # model_mode == "perf"
+    perf_step = (os.environ.get("AIL_MODEL_PERF_STEP") or "all").strip().lower()
+    if perf_step not in ("all", "paired", "baseline", "components"):
+        raise BridgeError(
+            f"AIL_MODEL_PERF_STEP must be one of all/paired/baseline/components, got {perf_step!r}",
+            config_category="CONFIG",
+        )
+    candidates: list[tuple[str, str]] = []
+    if perf_step == "paired":
+        candidates.append(("experiments/p2_perf/bench_paired.py", "experiments.p2_perf.bench_paired"))
+    else:
+        if perf_step in ("all", "baseline"):
+            candidates.append(("experiments/p2_perf/bench_baseline.py", "experiments.p2_perf.bench_baseline"))
+        if perf_step in ("all", "components"):
+            candidates.append(("experiments/p2_perf/bench_components.py", "experiments.p2_perf.bench_components"))
+
+    missing_runners = [
+        mod_rel for mod_rel, _ in candidates if not (source_root / mod_rel).is_file()
+    ]
+    if missing_runners:
+        raise BridgeError(
+            f"Model perf step {perf_step!r} missing required runner script(s): "
+            + ", ".join(missing_runners),
+            config_category="CONFIG",
+        )
+    runner_modules = [mod_name for _, mod_name in candidates]
+    if not runner_modules:
+        raise BridgeError("Model perf resolved zero runner modules", config_category="CONFIG")
 
     if (source_root / "tests" / "p2" / "test_p2_perf_r0_cpu.py").is_file():
         pytest_targets.append("tests/p2/test_p2_perf_r0_cpu.py")
     elif (source_root / "tests" / "p2" / "test_qwen3_8_full_a5.py").is_file():
         pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
     else:
-        pytest_targets.append("tests/unit")
-
-    runner_modules: list[str] = []
-    if model_mode == "smoke":
-        if (source_root / "experiments" / "p2_perf" / "bench_baseline.py").is_file():
-            runner_modules.append("experiments.p2_perf.bench_baseline")
-        elif (source_root / "tests" / "p2" / "test_qwen3_8_full_a5.py").is_file():
-            pytest_targets = ["tests/p2/test_qwen3_8_full_a5.py"]
-    elif model_mode == "perf":
-        perf_step = (os.environ.get("AIL_MODEL_PERF_STEP") or "all").strip().lower()
-        if perf_step not in ("all", "baseline", "components"):
-            raise BridgeError(
-                f"AIL_MODEL_PERF_STEP must be one of all/baseline/components, got {perf_step!r}",
-                config_category="CONFIG",
-            )
-        candidates = []
-        if perf_step in ("all", "baseline"):
-            candidates.append(("experiments/p2_perf/bench_baseline.py", "experiments.p2_perf.bench_baseline"))
-        if perf_step in ("all", "components"):
-            candidates.append(("experiments/p2_perf/bench_components.py", "experiments.p2_perf.bench_components"))
-        for mod_rel, mod_name in candidates:
-            if (source_root / mod_rel).is_file():
-                runner_modules.append(mod_name)
+        raise BridgeError(
+            "Model perf requires tests/p2/test_p2_perf_r0_cpu.py or "
+            "tests/p2/test_qwen3_8_full_a5.py",
+            config_category="CONFIG",
+        )
     return pytest_targets, runner_modules
 
 
@@ -1952,7 +1998,7 @@ def _run_npu_route(
         elif route == "model":
             model_ev = (ev_dir / "p2_perf") if ev_dir is not None else (run_dir / "ail_evidence" / "p2_perf")
             model_pytest_cmd = " ".join(shlex.quote(t) for t in model_pytest_targets)
-            if model_mode == "smoke" and not model_runner_modules and model_pytest_targets == ["tests/p2/test_qwen3_8_full_a5.py"]:
+            if model_mode == "smoke" and model_pytest_targets == ["tests/p2/test_qwen3_8_full_a5.py"]:
                 k_filter = "-k test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity"
                 bash_lines.append(
                     f"{shlex.quote(str(ail_python))} -m pytest {model_pytest_cmd} {k_filter} -v --color=no "
@@ -1966,7 +2012,12 @@ def _run_npu_route(
             for mod_name in model_runner_modules:
                 short_name = mod_name.rsplit(".", 1)[-1]
                 json_out = run_dir / f"{short_name}_{model_mode}_report.json"
-                extra_mode = f" --mode {shlex.quote(model_mode)}" if short_name == "bench_baseline" else ""
+                if short_name == "bench_baseline":
+                    extra_mode = f" --mode {shlex.quote(model_mode)}"
+                elif short_name == "bench_paired":
+                    extra_mode = " --mode paired"
+                else:
+                    extra_mode = ""
                 bash_lines.append(
                     f"{shlex.quote(str(ail_python))} -m {mod_name}{extra_mode} "
                     f"--evidence-dir {shlex.quote(str(model_ev))} "
@@ -2154,6 +2205,8 @@ def _run_npu_route(
             probe_ok = completed.returncode == 0 and "passed=True" in probe_text
         elif route == "model":
             probe_ok = completed.returncode == 0
+            if model_mode == "perf" and not model_runner_modules:
+                probe_ok = False
             for mod_name in model_runner_modules:
                 short_name = mod_name.rsplit(".", 1)[-1]
                 json_out = run_dir / f"{short_name}_{model_mode}_report.json"
@@ -2162,10 +2215,14 @@ def _run_npu_route(
                     break
                 try:
                     rep = json.loads(json_out.read_text(encoding="utf-8"))
-                    if rep.get("passed") is False or rep.get("status") == "FAIL":
-                        probe_ok = False
-                        break
-                except json.JSONDecodeError:
+                except (OSError, json.JSONDecodeError):
+                    probe_ok = False
+                    break
+                if (
+                    not isinstance(rep, dict)
+                    or rep.get("passed") is not True
+                    or rep.get("status") != "PASS"
+                ):
                     probe_ok = False
                     break
 
