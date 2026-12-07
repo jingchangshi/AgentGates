@@ -1706,6 +1706,23 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
             self.assertEqual(obs_paired["modelRunners"], ["experiments.p2_perf.bench_paired"])
             self.assertTrue(obs_paired["probePassed"])
 
+            # Skipped pytest tests must fail ail-npu-model-perf too (testsSkipped: 0)
+            orig_pytest_perf = (self.venv_site / "pytest.py").read_text(encoding="utf-8")
+            (self.venv_site / "pytest.py").write_text(
+                "import sys\n"
+                "if any('test_p2_perf_r0_cpu.py' in a for a in sys.argv):\n"
+                "    print('4 passed, 1 skipped in 0.01s')\n"
+                "    sys.exit(0)\n"
+                + orig_pytest_perf,
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"AIL_MODEL_PERF_STEP": "paired"}, clear=False):
+                rec_perf_skip = eng.run("ail-npu", self.source, ["ail-npu-model-perf"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_perf_skip["status"], "FAIL", rec_perf_skip)
+            obs_perf_skip = next(g for g in rec_perf_skip["gates"] if g["gateId"] == "ail-npu-model-perf")["observations"]
+            self.assertEqual(obs_perf_skip["testsSkipped"], 1)
+            (self.venv_site / "pytest.py").write_text(orig_pytest_perf, encoding="utf-8")
+
             # 4. Ambiguous or passed:false or missing JSON report must fail model gate
             (perf_dir / "bench_model_smoke.py").write_text(
                 "import argparse, json\nfrom pathlib import Path\n"

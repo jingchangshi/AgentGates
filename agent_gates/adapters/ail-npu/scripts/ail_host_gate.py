@@ -2228,7 +2228,7 @@ def _run_npu_route(
                     probe_ok = False
                     break
 
-        skip_ok = (counts["testsSkipped"] == 0) if (route == "model" and model_mode in ("smoke", "regression")) else True
+        skip_ok = (counts["testsSkipped"] == 0) if (route == "model" and model_mode in ("smoke", "regression", "perf")) else True
         all_ok = (
             completed.returncode == 0
             and doctor_ok

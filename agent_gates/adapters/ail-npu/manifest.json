@@ -22,7 +22,7 @@
     "engineeringCore": ">=2.0.0"
   },
   "files": {
-    "scripts/ail_host_gate.py": "25d342b93832e839243bace648296b50be00ab0b1dbebb64604cf5f8a4b75708",
+    "scripts/ail_host_gate.py": "c9aa42700317ef6f583d2c4fe0a7de79020f3f199be6dbfc2ffb01d03fdb0149",
     "patches/simpler_cann930_ccu_namespace.patch": "5bde99764b6d1b379ea776b478c895e566eeac223a5573b29bc59cb57318c5c3"
   },
   "recipes": [
@@ -424,6 +424,7 @@
         "upstreamLockVerified": true,
         "testsCollectedPositive": true,
         "notAllSkipped": true,
+        "testsSkipped": 0,
         "testsFailed": 0,
         "windowOpened": true,
         "windowReleased": true,
