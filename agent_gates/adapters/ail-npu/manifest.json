@@ -11,7 +11,8 @@
     "gdn-probe",
     "model-smoke",
     "model-regression",
-    "model-perf"
+    "model-perf",
+    "serving-regression"
   ],
   "skills": [],
   "permissions": {
@@ -22,7 +23,7 @@
     "engineeringCore": ">=2.0.0"
   },
   "files": {
-    "scripts/ail_host_gate.py": "c9aa42700317ef6f583d2c4fe0a7de79020f3f199be6dbfc2ffb01d03fdb0149",
+    "scripts/ail_host_gate.py": "35754768676ea2d296c5cffedef63d245e6d78f6e7bd52a46143d8728f32ef26",
     "patches/simpler_cann930_ccu_namespace.patch": "5bde99764b6d1b379ea776b478c895e566eeac223a5573b29bc59cb57318c5c3"
   },
   "recipes": [
@@ -252,6 +253,31 @@
       "blockedExitCodes": [
         75
       ]
+    },
+    {
+      "id": "ail-npu.serving",
+      "cwd": "source",
+      "timeout": 1800,
+      "deviceWindow": {
+        "waitSeconds": 60
+      },
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--serving",
+        "--timeout",
+        "1680"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/ail_host_gate.py",
+        "--check-config-model"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
     }
   ],
   "gates": [
@@ -415,6 +441,28 @@
     {
       "id": "ail-npu-model-perf",
       "recipeId": "ail-npu.model-perf",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "doctorStrictPassed": true,
+        "loadedRuntimeVerified": true,
+        "noCannShadowing": true,
+        "upstreamLockVerified": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsSkipped": 0,
+        "testsFailed": 0,
+        "windowOpened": true,
+        "windowReleased": true,
+        "occupancyRecorded": true
+      },
+      "dependsOn": [
+        "ail-npu-device"
+      ]
+    },
+    {
+      "id": "ail-npu-serving",
+      "recipeId": "ail-npu.serving",
       "gateType": "deterministic-test",
       "observationChecks": {
         "exitCodeZero": true,

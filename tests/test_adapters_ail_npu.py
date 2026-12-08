@@ -90,6 +90,7 @@ class AilNpuManifestAndParityTests(unittest.TestCase):
                 "ail-npu-model",
                 "ail-npu-model-regression",
                 "ail-npu-model-perf",
+                "ail-npu-serving",
             },
         )
         self.assertFalse(manifest.resolve_recipe("ail-npu.cpu", ROOT).uses_device)
@@ -102,6 +103,7 @@ class AilNpuManifestAndParityTests(unittest.TestCase):
             "ail-npu.model",
             "ail-npu.model-regression",
             "ail-npu.model-perf",
+            "ail-npu.serving",
         ):
             rec = manifest.resolve_recipe(rid, ROOT)
             self.assertTrue(rec.uses_device, rid)
@@ -1828,6 +1830,76 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
                 "ail-npu", self.source, ["ail-npu-model-regression"], env_file=self.env_file, device_id="2"
             )
             self.assertEqual(rec_missing_reg["status"], "BLOCKED_ENV", rec_missing_reg)
+
+    def test_serving_gate_and_cpu_serving_discovery(self):
+        serving_dir = self.source / "tests" / "serving"
+        serving_dir.mkdir(parents=True, exist_ok=True)
+        (serving_dir / "test_p3_serving_cpu.py").write_text("# serving cpu\n", encoding="utf-8")
+
+        trace_file = self.root / "cpu_serving_trace.jsonl"
+        eng = self._make_engine()
+        with patch.dict(os.environ, {"AIL_TEST_TRACE_FILE": str(trace_file)}, clear=False):
+            rec_cpu = eng.run("ail-npu", self.source, ["ail-npu-cpu"], env_file=self.env_file)
+        self.assertEqual(rec_cpu["status"], "PASS", rec_cpu)
+        pt_ev = next(
+            json.loads(line) for line in trace_file.read_text().splitlines() if '"pytest"' in line
+        )
+        self.assertIn("tests/serving", pt_ev["argv"])
+
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_GATES_SMI_COMMAND": str(self.smi_bin),
+                "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+            },
+            clear=False,
+        ):
+            # 1. Missing 64L weights must block ail-npu-serving with BLOCKED_ENV
+            rec_missing_w = eng.run("ail-npu", self.source, ["ail-npu-serving"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_missing_w["status"], "BLOCKED_ENV", rec_missing_w)
+
+            # 2. Populate full 64L weights, but missing test_p3_serving_real_a5.py -> BLOCKED_ENV
+            weights_dir = self.root / ".ail_weights" / "qwen3_8_27b"
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "p2_1_text_inventory_manifest.json",
+                "embed_tokens.pt",
+                "final_norm.pt",
+                "lm_head.pt",
+                "linear_attn_layer0.pt",
+                "layer0_norms.pt",
+                "layer0_mlp.pt",
+            ):
+                (weights_dir / fname).write_text("{}", encoding="utf-8")
+            for idx in range(1, 64):
+                (weights_dir / f"layer{idx}.pt").write_text("{}", encoding="utf-8")
+
+            rec_missing_t = eng.run("ail-npu", self.source, ["ail-npu-serving"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_missing_t["status"], "BLOCKED_ENV", rec_missing_t)
+
+            # 3. Populate test_p3_serving_real_a5.py -> PASS
+            (serving_dir / "test_p3_serving_real_a5.py").write_text("# serving npu\n", encoding="utf-8")
+            rec_pass = eng.run("ail-npu", self.source, ["ail-npu-serving"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_pass["status"], "PASS", rec_pass)
+            obs_srv = next(g for g in rec_pass["gates"] if g["gateId"] == "ail-npu-serving")["observations"]
+            self.assertEqual(obs_srv["pytestTargets"], ["tests/serving/test_p3_serving_real_a5.py"])
+            self.assertEqual(obs_srv["weightsDir"], str(weights_dir.resolve()))
+            self.assertEqual(obs_srv["testsSkipped"], 0)
+
+            # 4. Skipped test must fail ail-npu-serving (testsSkipped: 0)
+            orig_pytest = (self.venv_site / "pytest.py").read_text(encoding="utf-8")
+            (self.venv_site / "pytest.py").write_text(
+                "import sys\n"
+                "if any('test_p3_serving_real_a5.py' in a for a in sys.argv):\n"
+                "    print('0 passed, 1 skipped in 0.01s')\n"
+                "    sys.exit(0)\n"
+                + orig_pytest,
+                encoding="utf-8",
+            )
+            rec_skip = eng.run("ail-npu", self.source, ["ail-npu-serving"], env_file=self.env_file, device_id="2")
+            self.assertEqual(rec_skip["status"], "FAIL", rec_skip)
+            obs_skip = next(g for g in rec_skip["gates"] if g["gateId"] == "ail-npu-serving")["observations"]
+            self.assertEqual(obs_skip["testsSkipped"], 1)
 
 
 if __name__ == "__main__":

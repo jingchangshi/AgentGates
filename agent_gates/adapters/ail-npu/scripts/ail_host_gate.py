@@ -64,6 +64,7 @@ MODEL_REGRESSION_TEST_FILES = (
     "tests/p2/test_p2_perf_r0_cpu.py",
 )
 MODEL_MODES = ("smoke", "regression", "perf")
+SERVING_REQUIRED_TEST_FILE = "tests/serving/test_p3_serving_real_a5.py"
 MK2_TEST_FILE = "tests/probes/test_mk2_gdn.py"
 MK2_RUNNER_REL = "experiments/megakernel/run_mk2.py"
 
@@ -1430,7 +1431,7 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
             (run_dir / "doctor_cpu.json").write_text(doctor_proc.stdout or "", encoding="utf-8")
 
         cpu_test_dirs = ["tests/unit"]
-        for rel_dir in ("tests/foundation", "tests/p1", "tests/p2", "tests/e2e/p2"):
+        for rel_dir in ("tests/foundation", "tests/p1", "tests/p2", "tests/e2e/p2", "tests/serving"):
             if (source_root / rel_dir).is_dir():
                 cpu_test_dirs.append(rel_dir)
 
@@ -1863,6 +1864,23 @@ def _resolve_model_targets(source_root: Path, model_mode: str) -> tuple[list[str
     return pytest_targets, runner_modules
 
 
+def _resolve_serving_targets(source_root: Path) -> list[str]:
+    req_file = source_root / SERVING_REQUIRED_TEST_FILE
+    if not req_file.is_file():
+        raise BridgeError(
+            f"Serving gate missing required test file: {SERVING_REQUIRED_TEST_FILE}",
+            config_category="CONFIG",
+        )
+    targets = [SERVING_REQUIRED_TEST_FILE]
+    serving_dir = source_root / "tests" / "serving"
+    if serving_dir.is_dir():
+        for p in sorted(serving_dir.glob("test_*_real_a5.py")):
+            rel = p.relative_to(source_root).as_posix()
+            if rel not in targets:
+                targets.append(rel)
+    return targets
+
+
 def _run_npu_route(
     route: str,
     values: dict[str, str],
@@ -1875,6 +1893,7 @@ def _run_npu_route(
     mk_pytest_targets: list[str] = []
     model_pytest_targets: list[str] = []
     model_runner_modules: list[str] = []
+    serving_pytest_targets: list[str] = []
     has_mk2_runner = False
     mk2_extra_flags: list[str] = []
     if route == "gdn":
@@ -1883,8 +1902,14 @@ def _run_npu_route(
         mk_pytest_targets, has_mk2_runner, mk2_extra_flags = _resolve_megakernel_targets(source_root)
     elif route == "model":
         model_pytest_targets, model_runner_modules = _resolve_model_targets(source_root, model_mode)
+    elif route == "serving":
+        serving_pytest_targets = _resolve_serving_targets(source_root)
 
-    cfg = _validate_model_config(values, source_root) if route == "model" else _validate_device_config(values, source_root)
+    cfg = (
+        _validate_model_config(values, source_root)
+        if route in ("model", "serving")
+        else _validate_device_config(values, source_root)
+    )
     ail_python: Path = cfg["python"]
     deps_dir: Path = cfg["deps_dir"]
     ptoas_root: Path = cfg["ptoas_root"]
@@ -2026,6 +2051,12 @@ def _run_npu_route(
                     f"--json-out {shlex.quote(str(json_out))} "
                     f">> {shlex.quote(str(probe_log_path))} 2>&1"
                 )
+        elif route == "serving":
+            serving_pytest_cmd = " ".join(shlex.quote(t) for t in serving_pytest_targets)
+            bash_lines.append(
+                f"{shlex.quote(str(ail_python))} -m pytest {serving_pytest_cmd} -v -s --color=no "
+                f"{cache_opt} {basetemp_opt} > {shlex.quote(str(pytest_log_path))} 2>&1"
+            )
         else:
             raise AssertionError(f"unsupported NPU route: {route}")
 
@@ -2228,7 +2259,14 @@ def _run_npu_route(
                     probe_ok = False
                     break
 
-        skip_ok = (counts["testsSkipped"] == 0) if (route == "model" and model_mode in ("smoke", "regression", "perf")) else True
+        elif route == "serving":
+            probe_ok = completed.returncode == 0
+
+        skip_ok = (
+            (counts["testsSkipped"] == 0)
+            if (route == "serving" or (route == "model" and model_mode in ("smoke", "regression", "perf")))
+            else True
+        )
         all_ok = (
             completed.returncode == 0
             and doctor_ok
@@ -2281,6 +2319,9 @@ def _run_npu_route(
             obs["probePassed"] = probe_ok
             if probe_text:
                 obs["probeSummary"] = "\n".join(probe_text.splitlines()[-25:])
+        elif route == "serving":
+            obs["weightsDir"] = str(cfg["weights_dir"])
+            obs["pytestTargets"] = serving_pytest_targets
         if not all_ok:
             tail = "\n".join((completed.stderr or pytest_text).splitlines()[-20:])
             print(f"{PROG}: {route} failed (rc={completed.returncode}, doctor_ok={doctor_ok}, probe_ok={probe_ok})\n{tail}", file=sys.stderr)
@@ -2301,6 +2342,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     mode.add_argument("--megakernel", action="store_true")
     mode.add_argument("--gdn", action="store_true")
     mode.add_argument("--model", action="store_true")
+    mode.add_argument("--serving", action="store_true")
     parser.add_argument("--model-mode", choices=MODEL_MODES, default="smoke")
     parser.add_argument("--timeout", type=float, default=600.0)
     return parser.parse_args(argv)
@@ -2345,6 +2387,8 @@ def main(argv: list[str] | None = None) -> int:
             rc, obs = _run_npu_route("gdn", values, source_root, args.timeout)
         elif args.model:
             rc, obs = _run_npu_route("model", values, source_root, args.timeout, model_mode=args.model_mode)
+        elif args.serving:
+            rc, obs = _run_npu_route("serving", values, source_root, args.timeout)
         else:
             raise AssertionError("unreachable")
         _emit_json(obs)
