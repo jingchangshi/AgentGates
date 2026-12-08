@@ -1112,8 +1112,9 @@ def build(values: dict[str, str], source: Path, timeout: float) -> tuple[int, di
             shmem_dir = stage / '3rdparty' / 'shmem'
             shmem_cmd = os.linesep.join([
                 'export PATH=' + shlex.quote(os.pathsep.join(extra_path)) + ':"$PATH"',
+                'rm -f dist/*.whl',
                 'bash scripts/build.sh -python_extension -soc_type Ascend950',
-                shlex.quote(str(py)) + ' -m pip install --no-deps --force-reinstall --no-index dist/shmem-*.whl',
+                shlex.quote(str(py)) + ' -m pip install --no-deps --force-reinstall --no-index dist/cann_shmem-*.whl',
             ])
             rc, _ = _run_shell(values, shmem_cmd, cwd=shmem_dir, timeout=timeout, log=log, with_cann=True)
 

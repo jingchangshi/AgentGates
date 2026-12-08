@@ -338,7 +338,63 @@ def cmd_prepare(config, force):
     print(f"prepared {destination} from {source} @ {commit}")
 
 
-def cmd_build(config):
+def cmd_install_cann(config):
+    """Package built libaicpu_manager.so into a user-writable CANN tree.
+
+    Mirrors the host-side CANN steps of megakernel/install.sh (no root/npu-smi):
+      1. Pack output/libaicpu_manager.so into Ascend-aicpu_pk.tar.gz.
+      2. Copy tarball to <CANN_DIR>/compat/ and <CANN_DIR>/opp/built-in/op_impl/aicpu/kernel/.
+      3. Register Ascend-aicpu_pk.tar.gz in <CANN_DIR>/conf/ascend_package_load.ini.
+    """
+    import shutil
+    reference = Path(config["GLM52_REFERENCE_HOME"])
+    output_dir = reference / "output"
+    manager_so = output_dir / "libaicpu_manager.so"
+    if not manager_so.is_file():
+        raise ConfigError(f"built libaicpu_manager.so is missing: {manager_so} (run build first)")
+    cann_dir = Path(config["GLM52_CANN_DIR"])
+    compat_dir = cann_dir / "compat"
+    opp_kernel_dir = cann_dir / "opp" / "built-in" / "op_impl" / "aicpu" / "kernel"
+    ini_file = cann_dir / "conf" / "ascend_package_load.ini"
+    for target_dir in (compat_dir, opp_kernel_dir):
+        if not target_dir.is_dir():
+            raise ConfigError(f"CANN directory missing: {target_dir}")
+        if not os.access(target_dir, os.W_OK):
+            raise ConfigError(f"CANN directory is not writable by current user: {target_dir}")
+
+    pkg_dir = output_dir / "aicpu_kernels_device"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(manager_so, pkg_dir / "libaicpu_manager.so")
+    tarball = output_dir / "Ascend-aicpu_pk.tar.gz"
+    subprocess.run(
+        ["tar", "-zcf", str(tarball), "aicpu_kernels_device"],
+        cwd=str(output_dir),
+        check=True,
+    )
+    shutil.copy2(tarball, compat_dir / "Ascend-aicpu_pk.tar.gz")
+    shutil.copy2(tarball, opp_kernel_dir / "Ascend-aicpu_pk.tar.gz")
+
+    if ini_file.is_file():
+        if not os.access(ini_file, os.W_OK):
+            raise ConfigError(f"ascend_package_load.ini is not writable: {ini_file}")
+        content = ini_file.read_text(encoding="utf-8")
+        if "name:Ascend-aicpu_pk.tar.gz" not in content:
+            prefix = "" if (not content or content.endswith("\n")) else "\n"
+            entry = (
+                "name:Ascend-aicpu_pk.tar.gz\n"
+                "install_path:2\n"
+                "optional:true\n"
+                "package_path:compat\n"
+            )
+            if "load_as_per_soc:false" in content:
+                entry += "load_as_per_soc:false\n"
+            ini_file.write_text(content + prefix + entry, encoding="utf-8")
+            print(f"install-cann: registered Ascend-aicpu_pk.tar.gz in {ini_file}")
+    print(f"install-cann PASS: {tarball} -> {compat_dir} & {opp_kernel_dir}")
+    return 0
+
+
+def cmd_build_reference(config):
     reference = Path(config["GLM52_REFERENCE_HOME"])
     if not (reference / "build.sh").is_file() or not (reference / "CMakeLists.txt").is_file():
         raise ConfigError(f"reference source is not prepared: {reference} (run prepare first)")
@@ -375,6 +431,16 @@ def cmd_build(config):
         sys.stderr.write(_tail(log_path) + "\n")
         return rc
     print(f"build PASS; log: {log_path}")
+    compat_dir = Path(config["GLM52_CANN_DIR"]) / "compat"
+    if compat_dir.is_dir() and os.access(compat_dir, os.W_OK):
+        cmd_install_cann(config)
+    return 0
+
+
+def cmd_build(config):
+    rc = cmd_build_reference(config)
+    if rc != 0:
+        return rc
     return cmd_build_tiling(config)
 
 
@@ -638,11 +704,15 @@ def _pipeline_report(log_text):
     return report
 
 
-def cmd_run(config, layers, device_id, no_precompile, force_golden):
+def cmd_run(config, layers, device_id, no_precompile, force_golden,
+            *, tokens=None, tp_size=None, scope=None, seed=None, model_path=None):
     if layers < 1:
         raise ConfigError(f"--layers must be positive, got {layers}")
     if device_id < 0:
         raise ConfigError(f"--device-id must be nonnegative, got {device_id}")
+    resolved_tokens = str(config["GLM52_TOKENS"] if tokens is None else tokens)
+    resolved_tp = str(config["GLM52_TP_SIZE"] if tp_size is None else tp_size)
+    resolved_scope = str(config["GLM52_SCOPE"] if scope is None else scope)
     reference = Path(config["GLM52_REFERENCE_HOME"])
     td = Path(config["GLM52_TD_SOURCE"])
     overlay = _ensure_overlay(config)
@@ -654,24 +724,34 @@ def cmd_run(config, layers, device_id, no_precompile, force_golden):
         "--runtime-home", str(reference),
         "--golden-root", config["GLM52_GOLDEN_ROOT"],
         "--layers", str(layers),
-        "--tokens", config["GLM52_TOKENS"],
-        "--tp-size", config["GLM52_TP_SIZE"],
+        "--tokens", resolved_tokens,
+        "--tp-size", resolved_tp,
         "--device-id", str(device_id),
-        "--scope", config["GLM52_SCOPE"],
+        "--scope", resolved_scope,
         "--verbose",
     ]
+    if seed is not None:
+        command.extend(["--seed", str(seed)])
+    if model_path:
+        command.extend(["--model-path", str(model_path)])
     if no_precompile:
         command.append("--no-precompile-dispatch")
     if force_golden:
         command.append("--force-golden")
-    log_path = Path(config["GLM52_LOG_ROOT"]) / f"layers{layers}_dev{device_id}_{_stamp()}.log"
-    script = "\n".join(
-        [
-            _activation(config),
-            f"cd {shlex.quote(str(td))}",
-            "exec " + " ".join(shlex.quote(part) for part in command),
-        ]
+    log_path = (
+        Path(config["GLM52_LOG_ROOT"])
+        / f"layers{layers}_tp{resolved_tp}_tok{resolved_tokens}_dev{device_id}_{_stamp()}.log"
     )
+    script_lines = [
+        _activation(config),
+    ]
+    if resolved_scope == "boundaries" and "BLADE_TENSOR_DUMP" not in os.environ:
+        script_lines.append("export BLADE_TENSOR_DUMP=1")
+    script_lines.extend([
+        f"cd {shlex.quote(str(td))}",
+        "exec " + " ".join(shlex.quote(part) for part in command),
+    ])
+    script = "\n".join(script_lines)
     started = _now()
     rc = _run(script, td, log_path, _overlay_env(config, overlay))
     text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -684,7 +764,10 @@ def cmd_run(config, layers, device_id, no_precompile, force_golden):
             passed = False
     allpass = "[ALLPASS]" in text
     ok = rc == 0 and allpass and passed
-    print(f"layers={layers} device={device_id} exit={rc} allpass={allpass} passed={passed}")
+    print(
+        f"layers={layers} tp={resolved_tp} tokens={resolved_tokens} "
+        f"device={device_id} exit={rc} allpass={allpass} passed={passed}"
+    )
     print(f"log: {log_path}")
     if report:
         print(f"report: {report}")
@@ -704,12 +787,19 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     prepare = sub.add_parser("prepare", help="export the pinned reference source")
     prepare.add_argument("--force", action="store_true", help="re-export into a non-empty destination")
-    sub.add_parser("build", help="build the reference runtime with -p A5 -t Dump")
+    sub.add_parser("build", help="build the reference runtime with -p A5 -t Dump and tiling ext")
+    sub.add_parser("build-reference", help="build the reference runtime with -p A5 -t Dump only")
+    sub.add_parser("install-cann", help="pack and register libaicpu_manager.so in user-writable CANN")
     sub.add_parser("build-tiling", help="build the AscendC host tiling extension")
     sub.add_parser("preflight", help="verify artifacts, Dump flag and manager ABI")
     run = sub.add_parser("run", help="run one layer count on an authorized device")
     run.add_argument("--layers", type=int, required=True)
     run.add_argument("--device-id", type=int, required=True)
+    run.add_argument("--tokens", type=int, default=None)
+    run.add_argument("--tp-size", type=int, default=None)
+    run.add_argument("--scope", choices=("final", "boundaries"), default=None)
+    run.add_argument("--seed", type=int, default=None)
+    run.add_argument("--model-path", default=None)
     run.add_argument("--no-precompile-dispatch", action="store_true")
     run.add_argument("--force-golden", action="store_true")
     all_cmd = sub.add_parser("all", help="run layers 1, 2 and 4 sequentially")
@@ -730,13 +820,20 @@ def main(argv=None):
             return 0
         if args.command == "build":
             return cmd_build(config)
+        if args.command == "build-reference":
+            return cmd_build_reference(config)
+        if args.command == "install-cann":
+            return cmd_install_cann(config)
         if args.command == "build-tiling":
             return cmd_build_tiling(config)
         if args.command == "preflight":
             return cmd_preflight(config)
         if args.command == "run":
             return cmd_run(config, args.layers, args.device_id,
-                           args.no_precompile_dispatch, args.force_golden)
+                           args.no_precompile_dispatch, args.force_golden,
+                           tokens=args.tokens, tp_size=args.tp_size,
+                           scope=args.scope, seed=args.seed,
+                           model_path=args.model_path)
         if args.command == "all":
             for layers in (1, 2, 4):
                 if cmd_run(config, layers, args.device_id,

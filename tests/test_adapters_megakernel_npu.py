@@ -21,6 +21,8 @@ from agent_gates.registry import Registry
 
 ADAPTER = ROOT / "agent_gates" / "adapters" / "megakernel-npu"
 SCRIPT = ADAPTER / "scripts" / "megakernel_npu_gate.py"
+GLM52_SCRIPT = ADAPTER / "scripts" / "glm52_single_card.py"
+GLM52_E2E_SCRIPT = ADAPTER / "scripts" / "run_glm52_2card_4layer_e2e.sh"
 
 
 def load_script(path: Path, name: str):
@@ -33,6 +35,7 @@ def load_script(path: Path, name: str):
 
 
 GATE = load_script(SCRIPT, "megakernel_npu_gate_test")
+GLM52 = load_script(GLM52_SCRIPT, "glm52_single_card_test")
 
 
 class ManifestAndWiringCase(unittest.TestCase):
@@ -277,6 +280,104 @@ class StagingAndWindowCase(unittest.TestCase):
         self.assertFalse(zero["testsCollectedPositive"])
         all_skipped = GATE._cpu_observations(True, 3, 0, 0, 3, ["t.py"])
         self.assertFalse(all_skipped["notAllSkipped"])
+
+
+class Glm52RunnerAndE2ECase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_glm52_install_cann_packages_and_registers_idempotently(self):
+        ref_home = self.root / "reference"
+        output_dir = ref_home / "output"
+        output_dir.mkdir(parents=True)
+        (output_dir / "libaicpu_manager.so").write_bytes(b"ELF-mock-aicpu")
+
+        cann_dir = self.root / "cann"
+        compat_dir = cann_dir / "compat"
+        opp_kernel_dir = cann_dir / "opp/built-in/op_impl/aicpu/kernel"
+        conf_dir = cann_dir / "conf"
+        for d in (compat_dir, opp_kernel_dir, conf_dir):
+            d.mkdir(parents=True)
+        ini_file = conf_dir / "ascend_package_load.ini"
+        ini_file.write_text("load_as_per_soc:false\n", encoding="utf-8")
+
+        config = {
+            "GLM52_REFERENCE_HOME": str(ref_home),
+            "GLM52_CANN_DIR": str(cann_dir),
+        }
+        self.assertEqual(GLM52.cmd_install_cann(config), 0)
+        self.assertEqual(GLM52.cmd_install_cann(config), 0)
+        self.assertTrue((compat_dir / "Ascend-aicpu_pk.tar.gz").is_file())
+        self.assertTrue((opp_kernel_dir / "Ascend-aicpu_pk.tar.gz").is_file())
+        ini_text = ini_file.read_text(encoding="utf-8")
+        self.assertEqual(ini_text.count("name:Ascend-aicpu_pk.tar.gz"), 1)
+        self.assertIn("package_path:compat", ini_text)
+
+    def test_glm52_run_cli_overrides_and_boundaries_dump(self):
+        td = self.root / "td"
+        overlay = self.root / "overlay"
+        pipeline = overlay / "python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py"
+        pipeline.parent.mkdir(parents=True)
+        pipeline.write_text("# stub pipeline\n", encoding="utf-8")
+        log_root = self.root / "logs"
+        golden_root = self.root / "golden"
+        report_file = self.root / "comparison.json"
+        report_file.write_text('{"passed": true}\n', encoding="utf-8")
+
+        config = {
+            "GLM52_TOKENS": "8",
+            "GLM52_TP_SIZE": "1",
+            "GLM52_SCOPE": "final",
+            "GLM52_REFERENCE_HOME": str(self.root / "ref"),
+            "GLM52_TD_SOURCE": str(td),
+            "GLM52_PYTHON": "/usr/bin/python3",
+            "GLM52_GOLDEN_ROOT": str(golden_root),
+            "GLM52_LOG_ROOT": str(log_root),
+            "GLM52_CANN_SETUP": str(self.root / "set_env.sh"),
+            "GLM52_CONDA_SH": str(self.root / "conda.sh"),
+            "GLM52_CONDA_ENV": "megakernel-npu",
+        }
+        captured = {}
+
+        def fake_run(script, cwd, log_path, env):
+            captured["script"] = script
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(f"[ALLPASS] report={report_file}\n", encoding="utf-8")
+            return 0
+
+        with patch.object(GLM52, "_ensure_overlay", return_value=overlay), \
+             patch.object(GLM52, "_run", side_effect=fake_run), \
+             patch.object(GLM52, "_activation", return_value=""), \
+             patch.object(GLM52, "_overlay_env", return_value={}), \
+             patch.dict(os.environ, {}, clear=True):
+            rc = GLM52.cmd_run(
+                config,
+                layers=4,
+                device_id=0,
+                no_precompile=False,
+                force_golden=False,
+                tokens=16,
+                tp_size=2,
+                scope="boundaries",
+                seed=7,
+                model_path="/models/glm52",
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("export BLADE_TENSOR_DUMP=1", captured["script"])
+        self.assertIn("--tokens 16", captured["script"])
+        self.assertIn("--tp-size 2", captured["script"])
+        self.assertIn("--scope boundaries", captured["script"])
+        self.assertIn("--seed 7", captured["script"])
+        self.assertIn("--model-path /models/glm52", captured["script"])
+
+    def test_glm52_e2e_script_has_no_machine_paths_and_valid_syntax(self):
+        text = GLM52_E2E_SCRIPT.read_text(encoding="utf-8")
+        for forbidden in ("s00653124", "/home/", "/data/pri", "/data/miniconda"):
+            self.assertNotIn(forbidden, text)
+        proc = subprocess.run(["bash", "-n", str(GLM52_E2E_SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

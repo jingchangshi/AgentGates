@@ -49,14 +49,20 @@ cd <repo-root>/agent_gates/adapters/megakernel-npu
 cp glm52.env.example glm52.env
 chmod 600 glm52.env
 # fill in the host paths, then:
-python3 scripts/glm52_single_card.py config      # resolved paths, no execution
-python3 scripts/glm52_single_card.py prepare     # export pinned reference source
-python3 scripts/glm52_single_card.py build       # reference Dump + AscendC tiling ext, <=16 jobs
-python3 scripts/glm52_single_card.py build-tiling # AscendC host tiling ext only
-python3 scripts/glm52_single_card.py preflight   # Dump flag, APIs, tiling ext, manager ABI
+python3 scripts/glm52_single_card.py config           # resolved paths, no execution
+python3 scripts/glm52_single_card.py prepare          # export pinned reference source
+python3 scripts/glm52_single_card.py build            # reference Dump + CANN install + tiling ext, <=16 jobs
+python3 scripts/glm52_single_card.py build-reference  # reference Dump runtime only (+ CANN install if writable)
+python3 scripts/glm52_single_card.py install-cann     # pack/register libaicpu_manager.so into writable CANN tree
+python3 scripts/glm52_single_card.py build-tiling     # AscendC host tiling ext only
+python3 scripts/glm52_single_card.py preflight        # Dump flag, APIs, tiling ext, manager ABI
 python3 scripts/glm52_single_card.py run --layers 1 --device-id 0
+python3 scripts/glm52_single_card.py run --layers 4 --tp-size 2 --tokens 8 --scope boundaries --device-id 0
 python3 scripts/glm52_single_card.py all --device-id 0   # layers 1, 2, 4
+bash scripts/run_glm52_2card_4layer_e2e.sh --device-id 0  # one-click multi-card E2E orchestration
 ```
+
+`run` supports optional `--tokens`, `--tp-size`, `--scope` (`final` | `boundaries`), `--seed`, and `--model-path` overrides (automatically exporting `BLADE_TENSOR_DUMP=1` when `--scope boundaries` is active). `scripts/run_glm52_2card_4layer_e2e.sh` orchestrates reference preparation, untracked `3rdparty` symlinks, `agent-gates doctor`, reference build, `megakernel-npu-build` (with `report` / `verify-requirements`), tiling build, `preflight`, and the multi-card run while requiring an explicit `--device-id`.
 
 The tiling extension is compiled from the live TD source in an overlay tree; its
 `3rdparty/ascendc-ops` is linked to the reference checkout's
