@@ -1431,7 +1431,15 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
             (run_dir / "doctor_cpu.json").write_text(doctor_proc.stdout or "", encoding="utf-8")
 
         cpu_test_dirs = ["tests/unit"]
-        for rel_dir in ("tests/foundation", "tests/p1", "tests/p2", "tests/e2e/p2", "tests/serving"):
+        for rel_dir in (
+            "tests/foundation",
+            "tests/p1",
+            "tests/p2",
+            "tests/e2e/p2",
+            "tests/serving",
+            "tests/p5",
+            "tests/p6",
+        ):
             if (source_root / rel_dir).is_dir():
                 cpu_test_dirs.append(rel_dir)
 

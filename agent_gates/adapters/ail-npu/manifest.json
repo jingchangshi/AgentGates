@@ -23,7 +23,7 @@
     "engineeringCore": ">=2.0.0"
   },
   "files": {
-    "scripts/ail_host_gate.py": "35754768676ea2d296c5cffedef63d245e6d78f6e7bd52a46143d8728f32ef26",
+    "scripts/ail_host_gate.py": "9ba99d398746b6e6b1fcdc3736c3299d3c3384cabd333dad04c06d90e446bd00",
     "patches/simpler_cann930_ccu_namespace.patch": "5bde99764b6d1b379ea776b478c895e566eeac223a5573b29bc59cb57318c5c3"
   },
   "recipes": [
