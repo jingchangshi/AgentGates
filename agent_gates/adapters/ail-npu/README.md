@@ -12,6 +12,10 @@ Host-local engineering adapter for **Ascend Inference Lab (AIL)** using `agent_g
 | `ail-npu-e2e` | `ail-npu.e2e` | `windowed` | `ail-npu-device` | Runs `pytest tests/e2e -v` inside monitored device window. |
 | `ail-npu-megakernel` | `ail-npu.megakernel` | `windowed` | `ail-npu-device` | Runs `pytest tests/probes/test_mk0_mk1.py -v` and `python -m experiments.megakernel.run_mk1 --npu --warmup 5 --rounds 20`. |
 | `ail-npu-gdn` | `ail-npu.gdn` | `windowed` | `ail-npu-device` | Prepends `pypto-lib`, runs `pytest tests/probes/test_gdn.py -v` and `python -m experiments.gdn.run_gdn --mode npu --with-conv --record-a5-gaps`. |
+| `ail-npu-model` | `ail-npu.model` | `windowed` | `ail-npu-device` | Validates 64L weights, runs smoke pytest target & `experiments.p2_perf.bench_model_smoke` with `testsSkipped=0`. |
+| `ail-npu-model-regression` | `ail-npu.model-regression` | `windowed` | `ail-npu-device` | Runs full P2/P2-PERF 64L device regression suite (`tests/p2/*_a5.py`) with `testsSkipped=0`. |
+| `ail-npu-model-perf` | `ail-npu.model-perf` | `windowed` | `ail-npu-device` | Runs `AIL_MODEL_PERF_STEP` paired/baseline/components model benchmarks (`testsSkipped=0`). |
+| `ail-npu-serving` | `ail-npu.serving` | `windowed` | `ail-npu-device` | Validates 64L weights & runs `tests/serving/test_p3_serving_real_a5.py` inside monitored device window (`testsSkipped=0`). |
 
 ## Single Source of Truth (`upstream.lock`) & Patch Management
 

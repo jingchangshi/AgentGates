@@ -58,6 +58,13 @@ P1_GDN_TEST_FILES = (
     "tests/p1/test_gdn_decode_a5.py",
     "tests/p1/test_gdn_block_resident.py",
 )
+MODEL_REGRESSION_TEST_FILES = (
+    "tests/p2/test_decoder_layers_real_a5.py",
+    "tests/p2/test_qwen3_8_full_a5.py",
+    "tests/p2/test_p2_perf_r0_cpu.py",
+)
+MODEL_MODES = ("smoke", "regression", "perf")
+SERVING_REQUIRED_TEST_FILE = "tests/serving/test_p3_serving_real_a5.py"
 MK2_TEST_FILE = "tests/probes/test_mk2_gdn.py"
 MK2_RUNNER_REL = "experiments/megakernel/run_mk2.py"
 
@@ -765,6 +772,63 @@ def _validate_device_config(values: dict[str, str], source_root: Path) -> dict[s
     return cfg
 
 
+def _resolve_weights_dir(source_root: Path, deps_dir: Path | None) -> Path | None:
+    for var in ("AIL_FULL_WEIGHTS_DIR", "AIL_P2_WEIGHTS_DIR", "AIL_GDN_WEIGHTS_DIR", "AIL_WEIGHTS_DIR"):
+        raw = (os.environ.get(var) or "").strip()
+        if raw:
+            cand = Path(raw)
+            if cand.is_dir():
+                return cand.resolve()
+    if deps_dir is not None:
+        cand = deps_dir.parent / ".ail_weights" / "qwen3_8_27b"
+        if cand.is_dir():
+            return cand.resolve()
+    resolved_src = source_root.resolve()
+    for ancestor in (resolved_src.parent, resolved_src.parent.parent, resolved_src.parent.parent.parent):
+        cand = ancestor / ".ail_weights" / "qwen3_8_27b"
+        if cand.is_dir():
+            return cand.resolve()
+    return None
+
+
+def _require_full_64l_weights(source_root: Path, deps_dir: Path | None) -> Path:
+    weights_dir = _resolve_weights_dir(source_root, deps_dir)
+    if weights_dir is None:
+        raise BridgeError(
+            "Full 64-layer Qwen3.8-27B weights directory not found (checked AIL_FULL_WEIGHTS_DIR/"
+            "AIL_GDN_WEIGHTS_DIR/AIL_WEIGHTS_DIR, deps_dir parent, and source_root ancestors)",
+            config_category="CONFIG",
+        )
+    required = [
+        "p2_1_text_inventory_manifest.json",
+        "embed_tokens.pt",
+        "final_norm.pt",
+        "lm_head.pt",
+    ]
+    missing = [name for name in required if not (weights_dir / name).is_file()]
+    has_l0 = (weights_dir / "layer0.pt").is_file() or all(
+        (weights_dir / name).is_file()
+        for name in ("linear_attn_layer0.pt", "layer0_norms.pt", "layer0_mlp.pt")
+    )
+    if not has_l0:
+        missing.append("layer0.pt or (linear_attn_layer0.pt, layer0_norms.pt, layer0_mlp.pt)")
+    missing.extend(f"layer{idx}.pt" for idx in range(1, 64) if not (weights_dir / f"layer{idx}.pt").is_file())
+    if missing:
+        preview = ", ".join(missing[:5])
+        suffix = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+        raise BridgeError(
+            f"Full 64-layer weights incomplete in {weights_dir}: missing {preview}{suffix}",
+            config_category="CONFIG",
+        )
+    return weights_dir
+
+
+def _validate_model_config(values: dict[str, str], source_root: Path) -> dict[str, Any]:
+    cfg = _validate_device_config(values, source_root)
+    cfg["weights_dir"] = _require_full_64l_weights(source_root, cfg["deps_dir"])
+    return cfg
+
+
 def _find_ptoas_exe(ptoas_root: Path) -> Path | None:
     for rel in ("bin/ptoas", "ptoas", "ptoas.sh"):
         cand = ptoas_root / rel
@@ -1218,6 +1282,8 @@ def _anti_shadowing_exports_bash(
         "set -euo pipefail",
         "export PYTHONNOUSERSITE=1",
         "export PYTHONDONTWRITEBYTECODE=1",
+        'export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"',
+        'export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"',
         "set +u",
         f"source {shlex.quote(str(cann_setup))}",
         "set -u",
@@ -1234,6 +1300,13 @@ def _anti_shadowing_exports_bash(
     ]
     if evidence_dir is not None:
         lines.append(f"export AIL_EVIDENCE_DIR={shlex.quote(str(evidence_dir))}")
+    weights_dir = _resolve_weights_dir(source_root, deps_dir)
+    if weights_dir is not None:
+        lines.extend([
+            f"export AIL_FULL_WEIGHTS_DIR={shlex.quote(str(weights_dir))}",
+            f"export AIL_GDN_WEIGHTS_DIR={shlex.quote(str(weights_dir))}",
+            f"export AIL_WEIGHTS_DIR={shlex.quote(str(weights_dir))}",
+        ])
     if device_id is not None:
         lines.extend([
             f"export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(device_id)}",
@@ -1305,7 +1378,7 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
         child_env = _clean_base_env(strip_cann_paths=True)
         base_path = child_env.get("PATH", "")
         child_env["PATH"] = f"{venv_bin}{os.pathsep}{base_path}" if base_path else str(venv_bin)
-        child_env["PYTHONPATH"] = f"{source_root}{os.pathsep}{venv_site}"
+        child_env["PYTHONPATH"] = str(source_root)
         child_env["PYTHONNOUSERSITE"] = "1"
         child_env["PYTHONDONTWRITEBYTECODE"] = "1"
         child_env["AIL_CANN_SETUP"] = ""
@@ -1315,6 +1388,18 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
         child_env["TMPDIR"] = str(run_dir / "tmp")
         child_env["TEMP"] = str(run_dir / "tmp")
         child_env["TMP"] = str(run_dir / "tmp")
+        deps_dir: Path | None = None
+        deps_raw = (values.get("AIL_NPU_DEPS_DIR") or "").strip()
+        if deps_raw:
+            cand_deps = Path(deps_raw)
+            if cand_deps.is_dir():
+                deps_dir = cand_deps.resolve()
+                child_env["AIL_DEPS_DIR"] = str(deps_dir)
+        weights_dir = _resolve_weights_dir(source_root, deps_dir)
+        if weights_dir is not None:
+            child_env["AIL_GDN_WEIGHTS_DIR"] = str(weights_dir)
+            child_env["AIL_WEIGHTS_DIR"] = str(weights_dir)
+            child_env["AIL_FULL_WEIGHTS_DIR"] = str(weights_dir)
         if ev_dir is not None:
             child_env["AIL_EVIDENCE_DIR"] = str(ev_dir)
         else:
@@ -1345,15 +1430,26 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
         if persistent:
             (run_dir / "doctor_cpu.json").write_text(doctor_proc.stdout or "", encoding="utf-8")
 
+        cpu_test_dirs = ["tests/unit"]
+        for rel_dir in (
+            "tests/foundation",
+            "tests/p1",
+            "tests/p2",
+            "tests/e2e/p2",
+            "tests/serving",
+            "tests/p5",
+            "tests/p6",
+        ):
+            if (source_root / rel_dir).is_dir():
+                cpu_test_dirs.append(rel_dir)
+
         pytest_cmd = [
             str(ail_python),
             "-m",
             "pytest",
-            "tests/unit",
-            "tests/foundation",
-            "tests/p1",
+            *cpu_test_dirs,
             "-m",
-            "not npu and not e2e",
+            "not npu",
             "-q",
             "--color=no",
             "-o",
@@ -1379,7 +1475,13 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
             and child_env.get("AIL_CANN_SETUP") == ""
             and child_env.get("ASCEND_RT_VISIBLE_DEVICES") == ""
         )
-        all_ok = doctor_ok and pytest_proc.returncode == 0 and counts["testsFailed"] == 0 and counts["testsCollected"] > 0
+        all_ok = (
+            doctor_ok
+            and pytest_proc.returncode == 0
+            and counts["testsFailed"] == 0
+            and counts["testsSkipped"] == 0
+            and counts["testsCollected"] > 0
+        )
 
         obs: dict[str, Any] = {
             "route": "cpu",
@@ -1675,22 +1777,147 @@ def _eval_mk2_report(mk2_json: Path) -> tuple[bool, bool]:
     return ok, explicit_fail
 
 
+def _resolve_model_targets(source_root: Path, model_mode: str) -> tuple[list[str], list[str]]:
+    if model_mode not in MODEL_MODES:
+        raise BridgeError(f"Unsupported --model-mode {model_mode!r}", config_category="CONFIG")
+    pytest_targets: list[str] = []
+    if model_mode == "regression":
+        missing_reg = [
+            rel for rel in MODEL_REGRESSION_TEST_FILES if not (source_root / rel).is_file()
+        ]
+        if missing_reg:
+            raise BridgeError(
+                f"Model regression missing required test file(s): {', '.join(missing_reg)}",
+                config_category="CONFIG",
+            )
+        pytest_targets.extend(MODEL_REGRESSION_TEST_FILES)
+        p2_dir = source_root / "tests" / "p2"
+        if p2_dir.is_dir():
+            for p in sorted(p2_dir.glob("test_p2_perf_*.py")):
+                rel = p.relative_to(source_root).as_posix()
+                if rel not in pytest_targets:
+                    pytest_targets.append(rel)
+        return pytest_targets, []
+
+    runner_modules: list[str] = []
+    if model_mode == "smoke":
+        has_smoke_runner = (source_root / "experiments" / "p2_perf" / "bench_model_smoke.py").is_file()
+        has_full_a5 = (source_root / "tests" / "p2" / "test_qwen3_8_full_a5.py").is_file()
+        if not has_smoke_runner and not has_full_a5:
+            raise BridgeError(
+                "Model smoke requires experiments/p2_perf/bench_model_smoke.py or "
+                "tests/p2/test_qwen3_8_full_a5.py",
+                config_category="CONFIG",
+            )
+        if has_smoke_runner:
+            runner_modules.append("experiments.p2_perf.bench_model_smoke")
+            if (source_root / "tests" / "p2" / "test_p2_perf_r0_cpu.py").is_file():
+                pytest_targets.append("tests/p2/test_p2_perf_r0_cpu.py")
+            elif has_full_a5:
+                pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
+            else:
+                p2_dir = source_root / "tests" / "p2"
+                extra_p2 = sorted(p2_dir.glob("test_p2_perf_*.py")) if p2_dir.is_dir() else []
+                if extra_p2:
+                    pytest_targets.append(extra_p2[0].relative_to(source_root).as_posix())
+                else:
+                    raise BridgeError(
+                        "Model smoke requires tests/p2/test_p2_perf_r0_cpu.py or "
+                        "tests/p2/test_qwen3_8_full_a5.py",
+                        config_category="CONFIG",
+                    )
+        else:
+            pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
+        return pytest_targets, runner_modules
+
+    # model_mode == "perf"
+    perf_step = (os.environ.get("AIL_MODEL_PERF_STEP") or "all").strip().lower()
+    if perf_step not in ("all", "paired", "baseline", "components"):
+        raise BridgeError(
+            f"AIL_MODEL_PERF_STEP must be one of all/paired/baseline/components, got {perf_step!r}",
+            config_category="CONFIG",
+        )
+    candidates: list[tuple[str, str]] = []
+    if perf_step == "paired":
+        candidates.append(("experiments/p2_perf/bench_paired.py", "experiments.p2_perf.bench_paired"))
+    else:
+        if perf_step in ("all", "baseline"):
+            candidates.append(("experiments/p2_perf/bench_baseline.py", "experiments.p2_perf.bench_baseline"))
+        if perf_step in ("all", "components"):
+            candidates.append(("experiments/p2_perf/bench_components.py", "experiments.p2_perf.bench_components"))
+
+    missing_runners = [
+        mod_rel for mod_rel, _ in candidates if not (source_root / mod_rel).is_file()
+    ]
+    if missing_runners:
+        raise BridgeError(
+            f"Model perf step {perf_step!r} missing required runner script(s): "
+            + ", ".join(missing_runners),
+            config_category="CONFIG",
+        )
+    runner_modules = [mod_name for _, mod_name in candidates]
+    if not runner_modules:
+        raise BridgeError("Model perf resolved zero runner modules", config_category="CONFIG")
+
+    if (source_root / "tests" / "p2" / "test_p2_perf_r0_cpu.py").is_file():
+        pytest_targets.append("tests/p2/test_p2_perf_r0_cpu.py")
+    elif (source_root / "tests" / "p2" / "test_qwen3_8_full_a5.py").is_file():
+        pytest_targets.append("tests/p2/test_qwen3_8_full_a5.py")
+    else:
+        raise BridgeError(
+            "Model perf requires tests/p2/test_p2_perf_r0_cpu.py or "
+            "tests/p2/test_qwen3_8_full_a5.py",
+            config_category="CONFIG",
+        )
+    return pytest_targets, runner_modules
+
+
+def _resolve_serving_targets(source_root: Path) -> list[str]:
+    req_file = source_root / SERVING_REQUIRED_TEST_FILE
+    if not req_file.is_file():
+        raise BridgeError(
+            f"Serving gate missing required test file: {SERVING_REQUIRED_TEST_FILE}",
+            config_category="CONFIG",
+        )
+    targets = [SERVING_REQUIRED_TEST_FILE]
+    serving_dir = source_root / "tests" / "serving"
+    if serving_dir.is_dir():
+        for p in sorted(serving_dir.glob("test_*_real_a5.py")):
+            rel = p.relative_to(source_root).as_posix()
+            if rel not in targets:
+                targets.append(rel)
+    return targets
+
+
 def _run_npu_route(
     route: str,
     values: dict[str, str],
     source_root: Path,
     timeout: float,
+    *,
+    model_mode: str = "smoke",
 ) -> tuple[int, dict[str, Any]]:
     gdn_pytest_targets: list[str] = []
     mk_pytest_targets: list[str] = []
+    model_pytest_targets: list[str] = []
+    model_runner_modules: list[str] = []
+    serving_pytest_targets: list[str] = []
     has_mk2_runner = False
     mk2_extra_flags: list[str] = []
     if route == "gdn":
         gdn_pytest_targets = _resolve_gdn_pytest_targets(source_root)
     elif route == "megakernel":
         mk_pytest_targets, has_mk2_runner, mk2_extra_flags = _resolve_megakernel_targets(source_root)
+    elif route == "model":
+        model_pytest_targets, model_runner_modules = _resolve_model_targets(source_root, model_mode)
+    elif route == "serving":
+        serving_pytest_targets = _resolve_serving_targets(source_root)
 
-    cfg = _validate_device_config(values, source_root)
+    cfg = (
+        _validate_model_config(values, source_root)
+        if route in ("model", "serving")
+        else _validate_device_config(values, source_root)
+    )
     ail_python: Path = cfg["python"]
     deps_dir: Path = cfg["deps_dir"]
     ptoas_root: Path = cfg["ptoas_root"]
@@ -1802,6 +2029,41 @@ def _run_npu_route(
                 f"{shlex.quote(str(ail_python))} -m experiments.gdn.run_gdn "
                 f"--mode npu --with-conv --record-a5-gaps --evidence-dir {shlex.quote(str(gdn_ev))} "
                 f"> {shlex.quote(str(probe_log_path))} 2>&1"
+            )
+        elif route == "model":
+            model_ev = (ev_dir / "p2_perf") if ev_dir is not None else (run_dir / "ail_evidence" / "p2_perf")
+            model_pytest_cmd = " ".join(shlex.quote(t) for t in model_pytest_targets)
+            if model_mode == "smoke" and model_pytest_targets == ["tests/p2/test_qwen3_8_full_a5.py"]:
+                k_filter = "-k test_npu_qwen3_8_64l_prefill_t17_and_t130_plus_32_decode_logits_parity"
+                bash_lines.append(
+                    f"{shlex.quote(str(ail_python))} -m pytest {model_pytest_cmd} {k_filter} -v --color=no "
+                    f"{cache_opt} {basetemp_opt} > {shlex.quote(str(pytest_log_path))} 2>&1"
+                )
+            else:
+                bash_lines.append(
+                    f"{shlex.quote(str(ail_python))} -m pytest {model_pytest_cmd} -v --color=no "
+                    f"{cache_opt} {basetemp_opt} > {shlex.quote(str(pytest_log_path))} 2>&1"
+                )
+            for mod_name in model_runner_modules:
+                short_name = mod_name.rsplit(".", 1)[-1]
+                json_out = run_dir / f"{short_name}_{model_mode}_report.json"
+                if short_name == "bench_baseline":
+                    extra_mode = f" --mode {shlex.quote(model_mode)}"
+                elif short_name == "bench_paired":
+                    extra_mode = " --mode paired"
+                else:
+                    extra_mode = ""
+                bash_lines.append(
+                    f"{shlex.quote(str(ail_python))} -m {mod_name}{extra_mode} "
+                    f"--evidence-dir {shlex.quote(str(model_ev))} "
+                    f"--json-out {shlex.quote(str(json_out))} "
+                    f">> {shlex.quote(str(probe_log_path))} 2>&1"
+                )
+        elif route == "serving":
+            serving_pytest_cmd = " ".join(shlex.quote(t) for t in serving_pytest_targets)
+            bash_lines.append(
+                f"{shlex.quote(str(ail_python))} -m pytest {serving_pytest_cmd} -v -s --color=no "
+                f"{cache_opt} {basetemp_opt} > {shlex.quote(str(pytest_log_path))} 2>&1"
             )
         else:
             raise AssertionError(f"unsupported NPU route: {route}")
@@ -1982,7 +2244,37 @@ def _run_npu_route(
                                 break
         elif route == "gdn":
             probe_ok = completed.returncode == 0 and "passed=True" in probe_text
+        elif route == "model":
+            probe_ok = completed.returncode == 0
+            if model_mode == "perf" and not model_runner_modules:
+                probe_ok = False
+            for mod_name in model_runner_modules:
+                short_name = mod_name.rsplit(".", 1)[-1]
+                json_out = run_dir / f"{short_name}_{model_mode}_report.json"
+                if not json_out.is_file():
+                    probe_ok = False
+                    break
+                try:
+                    rep = json.loads(json_out.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    probe_ok = False
+                    break
+                if (
+                    not isinstance(rep, dict)
+                    or rep.get("passed") is not True
+                    or rep.get("status") != "PASS"
+                ):
+                    probe_ok = False
+                    break
 
+        elif route == "serving":
+            probe_ok = completed.returncode == 0
+
+        skip_ok = (
+            (counts["testsSkipped"] == 0)
+            if (route == "serving" or (route == "model" and model_mode in ("smoke", "regression", "perf")))
+            else True
+        )
         all_ok = (
             completed.returncode == 0
             and doctor_ok
@@ -1992,6 +2284,7 @@ def _run_npu_route(
             and bool(patch_obs["verified"])
             and counts["testsFailed"] == 0
             and counts["testsCollected"] > 0
+            and skip_ok
             and probe_ok
         )
 
@@ -2026,6 +2319,17 @@ def _run_npu_route(
                 obs["mk2RunnerDetected"] = has_mk2_runner
             if probe_text:
                 obs["probeSummary"] = "\n".join(probe_text.splitlines()[-25:])
+        elif route == "model":
+            obs["modelMode"] = model_mode
+            obs["weightsDir"] = str(cfg["weights_dir"])
+            obs["pytestTargets"] = model_pytest_targets
+            obs["modelRunners"] = model_runner_modules
+            obs["probePassed"] = probe_ok
+            if probe_text:
+                obs["probeSummary"] = "\n".join(probe_text.splitlines()[-25:])
+        elif route == "serving":
+            obs["weightsDir"] = str(cfg["weights_dir"])
+            obs["pytestTargets"] = serving_pytest_targets
         if not all_ok:
             tail = "\n".join((completed.stderr or pytest_text).splitlines()[-20:])
             print(f"{PROG}: {route} failed (rc={completed.returncode}, doctor_ok={doctor_ok}, probe_ok={probe_ok})\n{tail}", file=sys.stderr)
@@ -2038,12 +2342,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     mode.add_argument("--check-config", action="store_true")
     mode.add_argument("--check-config-build", action="store_true")
     mode.add_argument("--check-config-device", action="store_true")
+    mode.add_argument("--check-config-model", action="store_true")
     mode.add_argument("--cpu", action="store_true")
     mode.add_argument("--build", action="store_true")
     mode.add_argument("--device", action="store_true")
     mode.add_argument("--e2e", action="store_true")
     mode.add_argument("--megakernel", action="store_true")
     mode.add_argument("--gdn", action="store_true")
+    mode.add_argument("--model", action="store_true")
+    mode.add_argument("--serving", action="store_true")
+    parser.add_argument("--model-mode", choices=MODEL_MODES, default="smoke")
     parser.add_argument("--timeout", type=float, default=600.0)
     return parser.parse_args(argv)
 
@@ -2051,7 +2359,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     source_root = _source_root()
-    is_check = args.check_config or args.check_config_build or args.check_config_device
+    is_check = (
+        args.check_config
+        or args.check_config_build
+        or args.check_config_device
+        or args.check_config_model
+    )
 
     try:
         values = machine_values()
@@ -2063,6 +2376,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.check_config_device:
             _validate_device_config(values, source_root)
+            return 0
+        if args.check_config_model:
+            _validate_model_config(values, source_root)
             return 0
 
         if args.cpu:
@@ -2077,6 +2393,10 @@ def main(argv: list[str] | None = None) -> int:
             rc, obs = _run_npu_route("megakernel", values, source_root, args.timeout)
         elif args.gdn:
             rc, obs = _run_npu_route("gdn", values, source_root, args.timeout)
+        elif args.model:
+            rc, obs = _run_npu_route("model", values, source_root, args.timeout, model_mode=args.model_mode)
+        elif args.serving:
+            rc, obs = _run_npu_route("serving", values, source_root, args.timeout)
         else:
             raise AssertionError("unreachable")
         _emit_json(obs)
