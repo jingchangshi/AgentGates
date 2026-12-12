@@ -20,6 +20,7 @@ import time
 
 from . import api_types as api
 from . import locking
+from .machine_env import is_device_adapter
 from .config import ConfigError
 from .device_probe import run_active_probe, run_passive_probe, validate_probe_environment
 from .docker_quarantine import QUARANTINED_GATES
@@ -421,7 +422,7 @@ def resolve_device_pool(
     workspace, manifest, ordered, _binding, effective_source = manager._resolve(
         workspace_id, adapter_id, list(gates), target, candidate, source=source
     )
-    needs_device = adapter_id.endswith("-npu") and any(
+    needs_device = is_device_adapter(adapter_id) and any(
         manifest.resolve_recipe(manifest.gates[gate_id]["recipeId"], effective_source).uses_device
         for gate_id in ordered
     )

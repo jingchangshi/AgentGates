@@ -25,6 +25,7 @@ import time
 from typing import Any, Callable
 
 from . import adapter_runtime, api_types as api, device_runtime, locking
+from .machine_env import is_device_adapter
 from .config import Config, ConfigError, ProbeConfig
 from .executor import file_reference, now
 
@@ -720,7 +721,7 @@ def probe_devices(
         if len(ws.adapters) == 1:
             resolved_adapter = ws.adapters[0]
         else:
-            npu_adapters = [aid for aid in ws.adapters if aid.endswith("-npu")]
+            npu_adapters = [aid for aid in ws.adapters if is_device_adapter(aid)]
             if len(npu_adapters) == 1:
                 resolved_adapter = npu_adapters[0]
     if resolved_adapter is not None:

@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "id": "triton-ascend",
+  "version": "1.0.0",
+  "capabilities": [
+    "build",
+    "cpu-regression",
+    "device-regression"
+  ],
+  "skills": [],
+  "permissions": {
+    "sourceWrite": false,
+    "hostExecution": true
+  },
+  "runtimeCompatibility": {
+    "engineeringCore": ">=2.0.0"
+  },
+  "files": {
+    "scripts/triton_ascend_gate.py": "39fd545d7febbfb0a1921167415d559463bd9b7e23b3d8ce0352fe9cc290f0f2"
+  },
+  "recipes": [
+    {
+      "id": "triton-ascend.build",
+      "cwd": "source",
+      "timeout": 3600,
+      "device": "none",
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/triton_ascend_gate.py",
+        "--build",
+        "--timeout",
+        "3300"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/triton_ascend_gate.py",
+        "--check-config-build"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "triton-ascend.cpu",
+      "cwd": "source",
+      "timeout": 660,
+      "device": "none",
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/triton_ascend_gate.py",
+        "--cpu",
+        "--timeout",
+        "600"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/triton_ascend_gate.py",
+        "--check-config-cpu"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    },
+    {
+      "id": "triton-ascend.device",
+      "cwd": "source",
+      "timeout": 1260,
+      "deviceWindow": {
+        "waitSeconds": 60
+      },
+      "argv": [
+        "python3",
+        "-B",
+        "{pack}/scripts/triton_ascend_gate.py",
+        "--device",
+        "--timeout",
+        "1200"
+      ],
+      "configCheck": [
+        "python3",
+        "-B",
+        "{pack}/scripts/triton_ascend_gate.py",
+        "--check-config-device"
+      ],
+      "blockedExitCodes": [
+        75
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "triton-ascend-build",
+      "recipeId": "triton-ascend.build",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "nativeLibraryPresent": true,
+        "optToolsPresent": true,
+        "tritonImported": true,
+        "tlaImported": true,
+        "isolatedInstallOk": true
+      }
+    },
+    {
+      "id": "triton-ascend-cpu",
+      "recipeId": "triton-ascend.cpu",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "testsCollectedPositive": true,
+        "notAllSkipped": true,
+        "testsFailed": 0
+      }
+    },
+    {
+      "id": "triton-ascend-device",
+      "recipeId": "triton-ascend.device",
+      "gateType": "deterministic-test",
+      "observationChecks": {
+        "exitCodeZero": true,
+        "tritonImported": true,
+        "tlaImported": true,
+        "isolatedInstallOk": true,
+        "npuAvailable": true,
+        "deviceCountOne": true,
+        "tensorOnDevice": true,
+        "numericalOk": true,
+        "synchronizeOk": true,
+        "deviceMemoryPositive": true,
+        "windowOpened": true,
+        "windowReleased": true,
+        "occupancyRecorded": true
+      },
+      "dependsOn": [
+        "triton-ascend-cpu"
+      ]
+    }
+  ]
+}

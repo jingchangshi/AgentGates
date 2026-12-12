@@ -22,6 +22,7 @@ import time
 from . import api_types as api
 from . import dynamic_target
 from . import systemd_units
+from .machine_env import is_device_adapter
 from .config import ConfigError, load
 from .docker_quarantine import is_quarantined_recipe, quarantine_reason
 from .evidence import EvidenceStore
@@ -231,7 +232,7 @@ class ExecutionManager:
             # card); keeping the canonical spelling here means the record, the
             # status and the receipt cannot disagree about which card ran.
             device = str(int(device))
-            if not adapter_id.endswith("-npu"):
+            if not is_device_adapter(adapter_id):
                 # No device variable exists for this Adapter, so naming a card
                 # cannot change what it executes. Refusing would break the
                 # host-only profiles that legitimately need no device.
@@ -249,7 +250,7 @@ class ExecutionManager:
                     field=f"workspaces.{workspace.id}.allowed_npu_devices",
                     details={"allowed": [str(d) for d in workspace.allowed_npu_devices or ()]})
             return device
-        if not adapter_id.endswith("-npu"):
+        if not is_device_adapter(adapter_id):
             return None
         if effective_allowed is not None and not effective_allowed:
             raise api.APIError(

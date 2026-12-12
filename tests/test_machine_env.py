@@ -45,6 +45,7 @@ TLNPU = load_script(ADAPTERS / 'tilelang-npu/scripts/tilelang_npu_gate.py', 'mac
 TFOUNDRY = load_script(ADAPTERS / 'tilefoundry-npu/scripts/tilefoundry_host_gate.py', 'machine_env_tilefoundry')
 AIL = load_script(ADAPTERS / 'ail-npu/scripts/ail_host_gate.py', 'machine_env_ail')
 MK = load_script(ADAPTERS / 'megakernel-npu/scripts/megakernel_npu_gate.py', 'machine_env_megakernel')
+TA = load_script(ADAPTERS / 'triton-ascend/scripts/triton_ascend_gate.py', 'machine_env_triton_ascend')
 
 
 class EnvironmentCase(unittest.TestCase):
@@ -57,7 +58,7 @@ class EnvironmentCase(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         for name in list(os.environ):
-            if name.startswith(('ASCENDNPU_', 'TILELANG_HIVM_', 'TLA_NPU_', 'FK_ASCEND_', 'AIL_NPU_')):
+            if name.startswith(('ASCENDNPU_', 'TILELANG_HIVM_', 'TLA_NPU_', 'FK_ASCEND_', 'AIL_NPU_', 'TRITON_ASCEND_')):
                 os.environ.pop(name)
 
     def write_env(self, name, values):
@@ -95,7 +96,8 @@ class KeySetParityCase(EnvironmentCase):
                                  (TLNPU, machine_env.TILELANG_NPU_KEYS),
                                  (TFOUNDRY, machine_env.TILEFOUNDRY_NPU_KEYS),
                                  (AIL, machine_env.AIL_NPU_KEYS),
-                                 (MK, machine_env.MEGAKERNEL_NPU_KEYS)):
+                                 (MK, machine_env.MEGAKERNEL_NPU_KEYS),
+                                 (TA, machine_env.TRITON_ASCEND_KEYS)):
             self.assertEqual(tuple(sorted(module.TOOLCHAIN_KEYS)),
                              tuple(sorted(expected)), module.__name__)
 
@@ -105,7 +107,7 @@ class KeySetParityCase(EnvironmentCase):
         # tree - it compiles through a prebuilt vendor wheel - so it declares the
         # directory (the engine resolves one for every Adapter) but not a job
         # count, and asserting one would demand a setting nothing consumes.
-        for keys in (machine_env.ASCENDNPU_KEYS, machine_env.TILELANG_HIVM_KEYS):
+        for keys in (machine_env.ASCENDNPU_KEYS, machine_env.TILELANG_HIVM_KEYS, machine_env.TRITON_ASCEND_KEYS):
             self.assertTrue([key for key in keys if key.endswith('_BUILD_SUBDIR')])
             self.assertTrue([key for key in keys if key.endswith('_NINJA_JOBS')])
         self.assertTrue([key for key in machine_env.TLA_NPU_KEYS
@@ -135,7 +137,8 @@ class KeySetParityCase(EnvironmentCase):
                       'tilelang-npu': TLNPU,
                       'tilefoundry-npu': TFOUNDRY,
                       'ail-npu': AIL,
-                      'megakernel-npu': MK}[adapter]
+                      'megakernel-npu': MK,
+                      'triton-ascend': TA}[adapter]
             path = self.root / f'{adapter}.env'
             text = ''.join(f'{key}=' + chr(10) for key in spec['keys'])
             path.write_text(text)

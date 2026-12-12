@@ -264,6 +264,12 @@ class PackagingCase(unittest.TestCase):
             self.assertNotIn(value, text)
         self.assertNotRegex(text, r'MEGAKERNEL_NPU_DEVICE_ID=[0-9]')
 
+    def test_triton_ascend_example_configuration_holds_no_machine_value(self):
+        text = (ADAPTERS / 'triton-ascend' / 'env.example.sh').read_text()
+        for value in ('s00653124', '/home/', '/data/pri', '/data/miniconda3'):
+            self.assertNotIn(value, text)
+        self.assertNotRegex(text, r'TRITON_ASCEND_DEVICE_ID=[0-9]')
+
 
 if __name__ == '__main__':
     unittest.main()

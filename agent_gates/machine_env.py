@@ -272,6 +272,30 @@ MEGAKERNEL_NPU_KEYS = (
     'MEGAKERNEL_NPU_DEVICE_TEST_MODE',
 )
 
+# triton-ascend host adapter: CANN + Conda + LLVM + AscendNPU-IR;
+# sourceWrite=false so builds stage incrementally into TRITON_ASCEND_WORK_ROOT
+# and install into an isolated WORK_ROOT/site-packages without touching Conda's
+# shared packages. Ninja concurrency is strictly capped at <= 16 cores.
+TRITON_ASCEND_KEYS = (
+    'TRITON_ASCEND_CANN_SETUP',
+    'TRITON_ASCEND_CONDA_SH',
+    'TRITON_ASCEND_CONDA_ENV',
+    'TRITON_ASCEND_CONDA_ENVS_PATH',
+    'TRITON_ASCEND_PYTHON',
+    'TRITON_ASCEND_LLVM_SYSPATH',
+    'TRITON_ASCEND_ASCENDNPU_IR_SRC',
+    'TRITON_ASCEND_BISHENGIR_BIN',
+    'TRITON_ASCEND_WORK_ROOT',
+    'TRITON_ASCEND_CMAKE_BIN',
+    'TRITON_ASCEND_BUILD_SUBDIR',
+    'TRITON_ASCEND_NINJA_JOBS',
+    'TRITON_ASCEND_LINK_JOBS',
+    'TRITON_ASCEND_BUILD_UT',
+    'TRITON_ASCEND_CPU_TESTS',
+    'TRITON_ASCEND_DEVICE_TESTS',
+    'TRITON_ASCEND_DEVICE_TEST_MODE',
+)
+
 # The adapter ID -> the prefix it owns, the selector variable it honours and the
 # machine file the checkout keeps beside its template.
 ADAPTERS = {
@@ -338,7 +362,30 @@ ADAPTERS = {
         'directory': 'megakernel-npu',
         'keys': MEGAKERNEL_NPU_KEYS,
     },
+    'triton-ascend': {
+        'prefix': 'TRITON_ASCEND_',
+        'selector': 'TRITON_ASCEND_ENV_FILE',
+        'directory': 'triton-ascend',
+        'keys': TRITON_ASCEND_KEYS,
+    },
 }
+
+DEVICE_ADAPTER_IDS = frozenset({
+    'tilelang-hivm-npu',
+    'tilelang-npu',
+    'tla-npu',
+    'forgekernel-ascend-npu',
+    'bska-npu',
+    'tilefoundry-npu',
+    'ail-npu',
+    'megakernel-npu',
+    'triton-ascend',
+})
+
+
+def is_device_adapter(adapter_id: str) -> bool:
+    """Return True when the adapter supports NPU device authorization."""
+    return adapter_id in DEVICE_ADAPTER_IDS or adapter_id.endswith('-npu')
 
 
 class MachineEnvError(ValueError):
