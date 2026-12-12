@@ -191,6 +191,20 @@ class ConfigAndValidationCase(unittest.TestCase):
                 with self.assertRaises(SystemExit) as caught:
                     GATE.main(["--check-config-cpu"])
                 self.assertEqual(caught.exception.code, 75)
+
+            # Reject MEGAKERNEL_NPU_ENABLE_ASCENDC_OPS=ON when excluded 3rdparty links are missing,
+            # and accept once valid directories/symlinks exist.
+            self.write_env(MEGAKERNEL_NPU_ENABLE_ASCENDC_OPS="ON")
+            with patch.dict(os.environ, base_env, clear=True):
+                with self.assertRaises(SystemExit) as caught:
+                    GATE.main(["--check-config-build"])
+                self.assertEqual(caught.exception.code, 75)
+            for rel in GATE.OPTIONAL_STAGE_SYMLINKS:
+                target_dir = self.root / "ext" / Path(rel).name
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (self.src / rel).symlink_to(target_dir)
+            with patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(GATE.main(["--check-config-build"]), 0)
         finally:
             os.chdir(old_cwd)
 
@@ -224,6 +238,71 @@ class StagingAndWindowCase(unittest.TestCase):
         self.assertEqual((dst / "python/triton_dist/mod.py").read_text(encoding="utf-8"), "x = 2\n")
         self.assertFalse((dst / "old.txt").exists())
         self.assertTrue(cached.is_file())
+
+        # Syncing a changed file whose source mtime predates an existing build object
+        # must refresh destination mtime so incremental builds recompile dependants.
+        (src / "python/triton_dist/mod.py").write_text("x = 3\n", encoding="utf-8")
+        os.utime(src / "python/triton_dist/mod.py", (1_000_000_000, 1_000_000_000))
+        GATE._sync_tree_incremental(
+            src, dst, ["python/triton_dist/mod.py"],
+            preserve_prefixes=("python/build",),
+        )
+        self.assertGreater(
+            (dst / "python/triton_dist/mod.py").stat().st_mtime,
+            cached.stat().st_mtime - 5.0,
+        )
+        self.assertGreater((dst / "python/triton_dist/mod.py").stat().st_mtime, 1_500_000_000)
+
+    def test_prepare_stage_syncs_and_cleans_optional_ascendc_symlinks(self):
+        src = self.root / "src_repo"
+        work_root = self.root / "work_root"
+        src.mkdir()
+        (src / "README.md").write_text("hi\n", encoding="utf-8")
+        (src / "3rdparty/triton-ascend").mkdir(parents=True)
+        (src / "3rdparty/shmem").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=str(src), check=True)
+        subprocess.run(["git", "-C", str(src), "add", "README.md"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(src),
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+        (src / ".git/info/exclude").write_text(
+            "3rdparty/ascendc-ops\n3rdparty/catlass\n3rdparty/catlass_a5\n",
+            encoding="utf-8",
+        )
+        ext = self.root / "ext_rt"
+        targets = {}
+        for rel in GATE.OPTIONAL_STAGE_SYMLINKS:
+            t = ext / Path(rel).name
+            t.mkdir(parents=True, exist_ok=True)
+            targets[rel] = t
+            (src / rel).symlink_to(t)
+
+        with patch.object(GATE, "_prepare_triton_ascend_stage"):
+            stage = GATE._prepare_stage(src, work_root)
+        for rel in GATE.OPTIONAL_STAGE_SYMLINKS:
+            dst_link = stage / rel
+            self.assertTrue(dst_link.is_symlink(), f"missing symlink in stage: {dst_link}")
+            self.assertEqual(os.readlink(dst_link), str(targets[rel].resolve()))
+
+        (src / "3rdparty/catlass").unlink()
+        with patch.object(GATE, "_prepare_triton_ascend_stage"):
+            stage = GATE._prepare_stage(src, work_root)
+        self.assertFalse((stage / "3rdparty/catlass").exists())
+        self.assertFalse((stage / "3rdparty/catlass").is_symlink())
+        self.assertTrue((stage / "3rdparty/ascendc-ops").is_symlink())
 
     def test_device_window_and_occupancy_modes(self):
         lock = self.root / "locks/npu-0.lock"
@@ -372,12 +451,165 @@ class Glm52RunnerAndE2ECase(unittest.TestCase):
         self.assertIn("--seed 7", captured["script"])
         self.assertIn("--model-path /models/glm52", captured["script"])
 
+    def test_glm52_preflight_accepts_split_c310_o_and_legacy_bc(self):
+        bcs = (
+            "megakernel_op.aic.c310.bc",
+            "megakernel_op.aiv.c310.bc",
+            "megakernel_op.mix.aic.c310.bc",
+            "megakernel_op.mix.aiv.c310.bc",
+        )
+        # (a) split .c310.o + minimal .bc
+        lib_split = self.root / "lib_split"
+        lib_split.mkdir()
+        for name in bcs:
+            (lib_split / name).write_bytes(b"BC\xc0\xde")
+        et_rel = b"\x7fELF" + b"\x00" * 12 + b"\x01\x00" + b"\x00" * 46 + b"dtile_ascendc_add"
+        (lib_split / "dtile_ascendc_add.c310.o").write_bytes(et_rel)
+        res_split = GLM52._verify_ascendc_artifacts(lib_split)
+        self.assertIn("4 bitcodes + 1 dtile_ascendc_*.c310.o objects", res_split)
+
+        # (b) legacy monolithic .bc
+        lib_legacy = self.root / "lib_legacy"
+        lib_legacy.mkdir()
+        for name in bcs:
+            (lib_legacy / name).write_bytes(b"BC\xc0\xde_dtile_ascendc_add")
+        res_legacy = GLM52._verify_ascendc_artifacts(lib_legacy)
+        self.assertIn("megakernel_op.aic.c310.bc=", res_legacy)
+
+        # (c) minimal .bc without .c310.o
+        lib_empty = self.root / "lib_empty"
+        lib_empty.mkdir()
+        for name in bcs:
+            (lib_empty / name).write_bytes(b"BC\xc0\xde")
+        with self.assertRaises(RuntimeError):
+            GLM52._verify_ascendc_artifacts(lib_empty)
+
+        # (d) non-relocatable ET_EXEC .c310.o
+        lib_exec = self.root / "lib_exec"
+        lib_exec.mkdir()
+        for name in bcs:
+            (lib_exec / name).write_bytes(b"BC\xc0\xde")
+        et_exec = b"\x7fELF" + b"\x00" * 12 + b"\x02\x00" + b"\x00" * 46 + b"dtile_ascendc_add"
+        (lib_exec / "dtile_ascendc_add.c310.o").write_bytes(et_exec)
+        with self.assertRaises(RuntimeError):
+            GLM52._verify_ascendc_artifacts(lib_exec)
+
     def test_glm52_e2e_script_has_no_machine_paths_and_valid_syntax(self):
         text = GLM52_E2E_SCRIPT.read_text(encoding="utf-8")
         for forbidden in ("s00653124", "/home/", "/data/pri", "/data/miniconda"):
             self.assertNotIn(forbidden, text)
         proc = subprocess.run(["bash", "-n", str(GLM52_E2E_SCRIPT)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_prepare_triton_ascend_stage_preserves_ascend_npu_ir_gitlink_for_setup_py(self):
+        src = self.root / "td_source"
+        ta_src = src / "3rdparty" / "triton-ascend"
+        npu_ir_src = ta_src / "third_party" / "ascend" / "AscendNPU-IR"
+        shallow_mirror = self.root / "shallow_mirror"
+        upstream_npu_ir = self.root / "upstream_npu_ir.git"
+        work_root = self.root / "work_root"
+        stage = work_root / "stage"
+
+        # Simulate npuir-shallow mirror lacking new_commit as remote.origin.url of npu_ir_src.
+        shallow_seed = self.root / "shallow_seed"
+        shallow_seed.mkdir()
+        (shallow_seed / "marker.txt").write_text("v1\n", encoding="utf-8")
+        for cmd in (
+            ["git", "init", "-q"],
+            ["git", "add", "-A"],
+            ["git", "-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "v1"],
+        ):
+            subprocess.run(cmd, cwd=str(shallow_seed), check=True)
+        old_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(shallow_seed), text=True).strip()
+        subprocess.run(["git", "clone", "--bare", "-q", str(shallow_seed), str(shallow_mirror)], check=True)
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "clone", "--depth", "1", "-q",
+             shallow_mirror.as_uri(), str(npu_ir_src)],
+            check=True,
+        )
+        subprocess.run(["git", "checkout", "-q", old_commit], cwd=str(npu_ir_src), check=True)
+
+        # Make new_commit in an orphan branch pushed only to upstream_npu_ir (unreachable by branch HEAD clone if non-branch).
+        (shallow_seed / "marker.txt").write_text("v2\n", encoding="utf-8")
+        for cmd in (
+            ["git", "add", "-A"],
+            ["git", "-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "v2"],
+        ):
+            subprocess.run(cmd, cwd=str(shallow_seed), check=True)
+        new_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(shallow_seed), text=True).strip()
+        subprocess.run(["git", "clone", "--bare", "-q", str(shallow_seed), str(upstream_npu_ir)], check=True)
+        (ta_src / "hello.txt").write_text("base\n", encoding="utf-8")
+        (ta_src / ".gitmodules").write_text(
+            f"[submodule \"third_party/ascend/AscendNPU-IR\"]\n\tpath = third_party/ascend/AscendNPU-IR\n\turl = {upstream_npu_ir.as_uri()}\n",
+            encoding="utf-8",
+        )
+        for cmd in (
+            ["git", "init", "-q"],
+            ["git", "add", "-A"],
+            ["git", "-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", "ta-base"],
+        ):
+            subprocess.run(cmd, cwd=str(ta_src), check=True)
+
+        ta_patch = src / "3rdparty" / "triton-ascend.patch"
+        ta_patch.write_text(
+            "diff --git a/hello.txt b/hello.txt\n"
+            "index df967b9..2673d3d 100644\n"
+            "--- a/hello.txt\n"
+            "+++ b/hello.txt\n"
+            "@@ -1 +1 @@\n"
+            "-base\n"
+            "+patched\n"
+            "diff --git a/third_party/ascend/AscendNPU-IR b/third_party/ascend/AscendNPU-IR\n"
+            f"index {old_commit}..{new_commit} 160000\n"
+            "--- a/third_party/ascend/AscendNPU-IR\n"
+            "+++ b/third_party/ascend/AscendNPU-IR\n"
+            "@@ -1 +1 @@\n"
+            f"-Subproject commit {old_commit}\n"
+            f"+Subproject commit {new_commit}\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(GATE._resolve_target_ascend_npu_ir_commit(src, ta_src), new_commit)
+        with patch.object(GATE, "GIT_SAFE", ("-c", "safe.directory=*", "-c", "protocol.file.allow=always")):
+            GATE._prepare_triton_ascend_stage(src, stage, work_root)
+
+        ta_dst = stage / "3rdparty" / "triton-ascend"
+        self.assertEqual((ta_dst / "hello.txt").read_text(encoding="utf-8"), "patched\n")
+        self.assertEqual((ta_dst / "third_party/ascend/AscendNPU-IR/marker.txt").read_text(encoding="utf-8"), "v2\n")
+
+        # Exercise setup.py's exact prepare_ascend_npu_ir + TA_dirty sequence offline.
+        idx = self.root / "tmp_index"
+        env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+        subprocess.run(
+            ["git", "apply", "--reverse", "--include=third_party/ascend/AscendNPU-IR",
+             f"--build-fake-ancestor={idx}", str(ta_patch)],
+            cwd=str(ta_dst), env=env, check=True,
+        )
+        if not subprocess.check_output(["git", "ls-files"], cwd=str(ta_dst), env=env):
+            subprocess.run(["git", "read-tree", "HEAD"], cwd=str(ta_dst), env=env, check=True)
+        target = subprocess.check_output(
+            ["git", "rev-parse", ":third_party/ascend/AscendNPU-IR"],
+            cwd=str(ta_dst), env=env, text=True,
+        ).strip()
+        self.assertEqual(target, new_commit)
+        subprocess.run(
+            ["git", "update-index", "--add", "--cacheinfo", f"160000,{target},third_party/ascend/AscendNPU-IR"],
+            cwd=str(ta_dst), env=env, check=True,
+        )
+        subprocess.run(
+            ["git", "submodule", "update", "--init", "--checkout", "third_party/ascend/AscendNPU-IR"],
+            cwd=str(ta_dst), env=env, check=True,
+        )
+        actual = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(ta_dst / "third_party/ascend/AscendNPU-IR"), text=True,
+        ).strip()
+        self.assertEqual(actual, target)
+        dirty_rc = subprocess.call(
+            ["git", "diff-index", "--quiet", "HEAD", "--", ":(exclude)third_party/ascend/AscendNPU-IR"],
+            cwd=str(ta_dst),
+        )
+        self.assertNotEqual(dirty_rc, 0)
 
 
 if __name__ == "__main__":

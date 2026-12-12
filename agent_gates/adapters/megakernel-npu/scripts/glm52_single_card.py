@@ -546,6 +546,40 @@ def _python_check(config, env, code):
     )
 
 
+def _verify_ascendc_artifacts(lib: Path) -> str:
+    expected_bcs = (
+        "megakernel_op.aic.c310.bc",
+        "megakernel_op.aiv.c310.bc",
+        "megakernel_op.mix.aic.c310.bc",
+        "megakernel_op.mix.aiv.c310.bc",
+    )
+    files = [lib / name for name in expected_bcs if (lib / name).is_file()]
+    if len(files) != len(expected_bcs):
+        raise FileNotFoundError(
+            f"expected four megakernel bitcode files under {lib}, got {len(files)}"
+        )
+    objects = sorted(lib.glob("dtile_ascendc_*.c310.o"))
+    if objects:
+        for obj in objects:
+            data = obj.read_bytes()
+            if len(data) <= 64 or not data.startswith(b"\x7fELF") or data[16:18] != b"\x01\x00":
+                raise RuntimeError(
+                    f"{obj.name} is not a valid little-endian relocatable ELF object (ET_REL)"
+                )
+            if b"dtile_ascendc" not in data:
+                raise RuntimeError(f"{obj.name} has no dtile_ascendc symbol bytes")
+        return f"{len(files)} bitcodes + {len(objects)} dtile_ascendc_*.c310.o objects"
+
+    for path in files:
+        data = path.read_bytes()
+        if b"dtile_ascendc" not in data:
+            raise RuntimeError(
+                f"no dtile_ascendc_*.c310.o objects found under {lib} and {path.name} has no "
+                "dtile_ascendc symbols; rebuild with TRITON_ENABLE_ASCENDC_OPS=ON"
+            )
+    return ", ".join(f"{path.name}={path.stat().st_size}" for path in files)
+
+
 def cmd_preflight(config):
     overlay = _ensure_overlay(config)
     env = _overlay_env(config, overlay)
@@ -593,8 +627,16 @@ def cmd_preflight(config):
     def td_api():
         code = "\n".join([
             "import triton_dist, triton",
-            "from triton_dist.tools import ascend_device_export",
-            "print('triton_dist', triton_dist.__file__, 'triton', triton.__version__)",
+            "try:",
+            "    from triton_dist.language.extra.ascend import device_export as td_export",
+            "    from triton.backends.ascend import device_export as triton_export",
+            "    assert hasattr(td_export, 'DeviceFunction') and hasattr(td_export, 'mk_dispatch_arm_call')",
+            "    assert hasattr(triton_export, 'compile_device_library')",
+            "    export_mod = td_export.__name__",
+            "except ImportError:",
+            "    from triton_dist.tools import ascend_device_export as td_export",
+            "    export_mod = td_export.__name__",
+            "print('triton_dist', triton_dist.__file__, 'triton', triton.__version__, 'export', export_mod)",
         ])
         done = _python_check(config, env, code)
         if done.returncode != 0:
@@ -605,28 +647,24 @@ def cmd_preflight(config):
         bin_dir = (config.get("GLM52_BISHENGIR_BIN") or "").strip()
         if not bin_dir:
             raise RuntimeError("GLM52_BISHENGIR_BIN is empty; TD dispatch needs a matched opt/compile pair")
+        versions = []
         for name in ("bishengir-opt", "bishengir-compile"):
             path = Path(bin_dir) / name
             if not path.is_file() or not os.access(path, os.X_OK):
                 raise FileNotFoundError(f"missing executable: {path}")
-        done = subprocess.run(
-            [str(Path(bin_dir) / "bishengir-opt"), "--version"],
-            capture_output=True, text=True,
-        )
-        if done.returncode != 0:
-            raise RuntimeError((done.stderr or done.stdout).strip()[-500:])
-        return done.stdout.strip().splitlines()[0]
+            done = subprocess.run(
+                [str(path), "--version"],
+                capture_output=True, text=True,
+            )
+            if done.returncode != 0:
+                raise RuntimeError((done.stderr or done.stdout).strip()[-500:])
+            first_line = done.stdout.strip().splitlines()[0] if done.stdout.strip() else name
+            versions.append(first_line)
+        return " | ".join(versions)
 
     def ascendc_bitcode():
         lib = _site_packages(config) / "triton" / "backends" / "ascend" / "lib"
-        files = sorted(lib.glob("megakernel_op.*.c310.bc"))
-        if len(files) != 4:
-            raise FileNotFoundError(f"expected four megakernel bitcode files under {lib}, got {len(files)}")
-        for path in files:
-            data = path.read_bytes()
-            if b"dtile_ascendc" not in data:
-                raise RuntimeError(f"{path.name} has no dtile_ascendc symbols; rebuild with TRITON_ENABLE_ASCENDC_OPS=ON")
-        return ", ".join(f"{path.name}={path.stat().st_size}" for path in files)
+        return _verify_ascendc_artifacts(lib)
 
     def tiling_ext():
         code = "\n".join([

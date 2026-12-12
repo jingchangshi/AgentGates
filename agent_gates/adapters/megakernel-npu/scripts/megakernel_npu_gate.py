@@ -61,8 +61,9 @@ DEFAULT_WINDOW_WAIT_SECONDS = 60.0
 SMI_TRANSIENT_RETRY_CODES = frozenset({215})
 SMI_RETRY_BACKOFF_SECONDS = (0.15, 0.35)
 
-# Exact AscendNPU-IR commit pinned by python/setup.py in Triton-distributed-ascend.
+# Fallback AscendNPU-IR commit if neither triton-ascend.patch nor gitlink resolves one.
 PINNED_ASCEND_NPU_IR_COMMIT = 'af366381db32f9c4c73521a2fe54647bf77e0614'
+ASCEND_NPU_IR_RELPATH = 'third_party/ascend/AscendNPU-IR'
 
 # Kept in strict parity with agent_gates.machine_env.MEGAKERNEL_NPU_KEYS.
 MEGAKERNEL_NPU_KEYS = (
@@ -111,6 +112,12 @@ MEGAKERNEL_BITCODES = (
     'megakernel_op.aiv.c310.bc',
     'megakernel_op.mix.aic.c310.bc',
     'megakernel_op.mix.aiv.c310.bc',
+)
+
+OPTIONAL_STAGE_SYMLINKS = (
+    '3rdparty/ascendc-ops',
+    '3rdparty/catlass',
+    '3rdparty/catlass_a5',
 )
 
 SAFE_BUILD_SUBDIR = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
@@ -445,6 +452,12 @@ def check_config_build(values: dict[str, str], source: Path) -> int:
         raise BridgeError(
             f'{source}/3rdparty/triton-ascend is not initialized; run git submodule update --init'
         )
+    if on_off_flag(values, 'MEGAKERNEL_NPU_ENABLE_ASCENDC_OPS', 'OFF') == 'ON':
+        for rel in OPTIONAL_STAGE_SYMLINKS:
+            if not (source / rel).is_dir():
+                raise BridgeError(
+                    f'MEGAKERNEL_NPU_ENABLE_ASCENDC_OPS=ON requires existing directory or symlink {source / rel}'
+                )
     llvm_dir = _required_dir(values, 'MEGAKERNEL_NPU_LLVM_SYSPATH')
     for sub in ('include', 'lib'):
         if not (llvm_dir / sub).is_dir():
@@ -789,6 +802,9 @@ def _copy_if_changed(src: Path, dst: Path) -> None:
     elif dst.is_symlink():
         dst.unlink()
     shutil.copy2(src, dst)
+    # Refresh mtime on copied/changed files so incremental Ninja rebuilds never
+    # treat an older checkout's header/source as older than an existing .o.
+    os.utime(dst, None)
 
 
 def _sync_tree_incremental(
@@ -828,11 +844,158 @@ def _sync_tree_incremental(
         _copy_if_changed(src_root / rel, dst_root / rel)
 
 
+def _resolve_target_ascend_npu_ir_commit(source: Path, ta_src: Path) -> str:
+    """Resolve the target AscendNPU-IR commit from triton-ascend.patch or the gitlink."""
+    ta_patch = source / '3rdparty' / 'triton-ascend.patch'
+    if ta_patch.is_file():
+        in_submodule_hunk = False
+        header = f'diff --git a/{ASCEND_NPU_IR_RELPATH} b/{ASCEND_NPU_IR_RELPATH}'
+        for line in ta_patch.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('diff --git '):
+                in_submodule_hunk = line.strip() == header
+                continue
+            if in_submodule_hunk:
+                match = re.match(r'^\+Subproject commit ([0-9a-f]{40})\s*$', line)
+                if match:
+                    return match.group(1)
+    try:
+        done = subprocess.run(
+            ['git', *GIT_SAFE, '-C', str(ta_src), 'rev-parse', f'HEAD:{ASCEND_NPU_IR_RELPATH}'],
+            capture_output=True, text=True, env=_git_clean_env(), timeout=60,
+        )
+        if done.returncode == 0 and re.fullmatch(r'[0-9a-f]{40}', done.stdout.strip()):
+            return done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return PINNED_ASCEND_NPU_IR_COMMIT
+
+
+def _resolve_ascend_npu_ir_urls(ta_src: Path, npu_ir_src: Path) -> list[str]:
+    """Resolve ordered candidate clone URLs for AscendNPU-IR without mutating --source."""
+    candidates = []
+    if (npu_ir_src / '.git').exists():
+        candidates.append((npu_ir_src, ['config', '--get', 'remote.origin.url']))
+    if (ta_src / '.gitmodules').is_file():
+        candidates.append((ta_src, ['config', '-f', '.gitmodules', '--get', f'submodule.{ASCEND_NPU_IR_RELPATH}.url']))
+    urls: list[str] = []
+    for repo_dir, args in candidates:
+        try:
+            done = subprocess.run(
+                ['git', *GIT_SAFE, '-C', str(repo_dir), *args],
+                capture_output=True, text=True, env=_git_clean_env(), timeout=60,
+            )
+            url = done.stdout.strip()
+            if done.returncode == 0 and url and url not in urls:
+                urls.append(url)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    default_url = 'https://gitcode.com/Ascend/AscendNPU-IR.git'
+    if default_url not in urls:
+        urls.append(default_url)
+    return urls
+
+
+def _resolve_ascend_npu_ir_url(ta_src: Path, npu_ir_src: Path) -> str:
+    return _resolve_ascend_npu_ir_urls(ta_src, npu_ir_src)[0]
+
+
+def _prepare_ascend_npu_ir_repo(
+    ta_src: Path,
+    npu_ir_dst: Path,
+    work_root: Path,
+    target_commit: str,
+) -> Path:
+    """Populate a bare AscendNPU-IR cache inside work_root and check out target_commit."""
+    npu_ir_src = ta_src / ASCEND_NPU_IR_RELPATH
+    cache_repo = work_root / '.ascend_npu_ir_cache.git'
+    git_env = _git_clean_env()
+
+    if not (cache_repo / 'HEAD').is_file():
+        if cache_repo.exists() or cache_repo.is_symlink():
+            if cache_repo.is_dir() and not cache_repo.is_symlink():
+                shutil.rmtree(cache_repo)
+            else:
+                cache_repo.unlink()
+        if (npu_ir_src / '.git').exists():
+            done = subprocess.run(
+                ['git', *GIT_SAFE, 'clone', '--bare', '--no-hardlinks', str(npu_ir_src), str(cache_repo)],
+                capture_output=True, text=True, env=git_env, timeout=300,
+            )
+            if done.returncode != 0:
+                raise BridgeError(f'failed to seed bare AscendNPU-IR cache from {npu_ir_src}: {done.stderr}')
+        else:
+            done = subprocess.run(
+                ['git', 'init', '--bare', '-q', str(cache_repo)],
+                capture_output=True, text=True, env=git_env, timeout=60,
+            )
+            if done.returncode != 0:
+                raise BridgeError(f'failed to init bare AscendNPU-IR cache: {done.stderr}')
+
+    def _has_commit() -> bool:
+        chk = subprocess.run(
+            ['git', *GIT_SAFE, '-C', str(cache_repo), 'cat-file', '-e', f'{target_commit}^{{commit}}'],
+            capture_output=True, text=True, env=git_env, timeout=60,
+        )
+        return chk.returncode == 0
+
+    pinned_ref = f'refs/heads/pinned-{target_commit[:12]}'
+    if not _has_commit() and (npu_ir_src / '.git').exists():
+        subprocess.run(
+            ['git', *GIT_SAFE, '-C', str(cache_repo), 'fetch', '--no-tags', str(npu_ir_src), f'+{target_commit}:{pinned_ref}'],
+            capture_output=True, text=True, env=git_env, timeout=300,
+        )
+
+    urls = _resolve_ascend_npu_ir_urls(ta_src, npu_ir_src)
+    for url in urls:
+        if _has_commit():
+            break
+        subprocess.run(
+            ['git', *GIT_SAFE, '-C', str(cache_repo), 'fetch', '--no-tags', '--depth', '1', url, f'+{target_commit}:{pinned_ref}'],
+            capture_output=True, text=True, env=git_env, timeout=300,
+        )
+        if not _has_commit():
+            subprocess.run(
+                ['git', *GIT_SAFE, '-C', str(cache_repo), 'fetch', '--no-tags', url],
+                capture_output=True, text=True, env=git_env, timeout=600,
+            )
+    if not _has_commit():
+        raise BridgeError(f'failed to obtain AscendNPU-IR commit {target_commit} from {urls}')
+
+    upd = subprocess.run(
+        ['git', *GIT_SAFE, '-C', str(cache_repo), 'update-ref', pinned_ref, f'{target_commit}^{{commit}}'],
+        capture_output=True, text=True, env=git_env, timeout=60,
+    )
+    if upd.returncode != 0:
+        raise BridgeError(f'failed to pin {target_commit} in AscendNPU-IR cache: {upd.stderr}')
+
+    if npu_ir_dst.exists() or npu_ir_dst.is_symlink():
+        if npu_ir_dst.is_dir() and not npu_ir_dst.is_symlink():
+            shutil.rmtree(npu_ir_dst)
+        else:
+            npu_ir_dst.unlink()
+    npu_ir_dst.parent.mkdir(parents=True, exist_ok=True)
+    cache_uri = cache_repo.resolve().as_uri()
+    for cmd, desc in (
+        (['git', 'init', '-q', str(npu_ir_dst)], 'init'),
+        (['git', *GIT_SAFE, '-C', str(npu_ir_dst), 'remote', 'add', 'origin', cache_uri], 'remote-add'),
+        (['git', *GIT_SAFE, '-c', 'protocol.file.allow=always', '-C', str(npu_ir_dst),
+          'fetch', '--no-tags', '--depth', '1', 'origin', pinned_ref], 'fetch'),
+        (['git', *GIT_SAFE, '-C', str(npu_ir_dst), 'checkout', '--detach', '-q', target_commit], 'checkout'),
+    ):
+        done = subprocess.run(cmd, capture_output=True, text=True, env=git_env, timeout=300)
+        if done.returncode != 0:
+            raise BridgeError(f'failed to {desc} AscendNPU-IR at {target_commit}: {done.stderr}')
+    if _git_head(npu_ir_dst) != target_commit:
+        raise BridgeError(f'AscendNPU-IR checkout mismatch: expected {target_commit}, got {_git_head(npu_ir_dst)}')
+    return cache_repo
+
+
 def _triton_ascend_patch_digest(source: Path) -> str:
     """Digest inputs that determine patched stage/3rdparty/triton-ascend state."""
     ta_dir = source / '3rdparty' / 'triton-ascend'
-    h = hashlib.sha256(b'stage-v2\0')
+    h = hashlib.sha256(b'stage-v3-gitlink\0')
     h.update(_git_head(ta_dir).encode('utf-8') + b'\0')
+    h.update(_resolve_target_ascend_npu_ir_commit(source, ta_dir).encode('utf-8') + b'\0')
     ta_patch = source / '3rdparty' / 'triton-ascend.patch'
     if ta_patch.is_file():
         h.update(b'triton-ascend.patch\0' + ta_patch.read_bytes() + b'\0')
@@ -853,16 +1016,29 @@ def _triton_ascend_patch_digest(source: Path) -> str:
     return h.hexdigest()
 
 
+def _patch_has_non_submodule_hunks(ta_patch: Path) -> bool:
+    """Return True if ta_patch modifies any path other than ASCEND_NPU_IR_RELPATH."""
+    header = f'diff --git a/{ASCEND_NPU_IR_RELPATH} b/{ASCEND_NPU_IR_RELPATH}'
+    for line in ta_patch.read_text(encoding='utf-8', errors='replace').splitlines():
+        if line.startswith('diff --git ') and line.strip() != header:
+            return True
+    return False
+
+
 def _prepare_triton_ascend_stage(source: Path, stage: Path, work_root: Path) -> None:
     """Prepare isolated patched stage/3rdparty/triton-ascend without mutating --source."""
     ta_src = source / '3rdparty' / 'triton-ascend'
     ta_dst = stage / '3rdparty' / 'triton-ascend'
     stamp_file = work_root / '.triton_ascend_patch_stamp'
     digest = _triton_ascend_patch_digest(source)
+    target_npu_ir = _resolve_target_ascend_npu_ir_commit(source, ta_src)
+    npu_ir_dst = ta_dst / ASCEND_NPU_IR_RELPATH
     if (
         stamp_file.is_file()
         and stamp_file.read_text(encoding='utf-8').strip() == digest
         and (ta_dst / '.git').is_dir()
+        and (npu_ir_dst / '.git').exists()
+        and _git_head(npu_ir_dst) == target_npu_ir
     ):
         return
 
@@ -885,32 +1061,8 @@ def _prepare_triton_ascend_stage(source: Path, stage: Path, work_root: Path) -> 
             rel = fname if rel_dir == '.' else f'{rel_dir}/{fname}'
             _copy_if_changed(ta_src / rel, ta_dst / rel)
 
-    # Populate AscendNPU-IR at exact pinned commit offline via git archive.
-    npu_ir_src = ta_src / 'third_party' / 'ascend' / 'AscendNPU-IR'
-    npu_ir_dst = ta_dst / 'third_party' / 'ascend' / 'AscendNPU-IR'
-    npu_ir_dst.mkdir(parents=True, exist_ok=True)
-    archived = False
-    if (npu_ir_src / '.git').exists():
-        archive = subprocess.run(
-            ['git', *GIT_SAFE, '-C', str(npu_ir_src), 'archive', PINNED_ASCEND_NPU_IR_COMMIT],
-            capture_output=True, env=_git_clean_env(), timeout=120,
-        )
-        if archive.returncode == 0 and archive.stdout:
-            extract = subprocess.run(
-                ['tar', '-xf', '-', '-C', str(npu_ir_dst)],
-                input=archive.stdout, capture_output=True, timeout=120,
-            )
-            if extract.returncode == 0:
-                archived = True
-    if not archived:
-        for directory, dirs, files in os.walk(npu_ir_src, followlinks=False):
-            dirs[:] = [d for d in dirs if d not in {'.git', 'build'}]
-            rel_dir = Path(directory).relative_to(npu_ir_src).as_posix()
-            for fname in files:
-                if fname == '.git':
-                    continue
-                rel = fname if rel_dir == '.' else f'{rel_dir}/{fname}'
-                _copy_if_changed(npu_ir_src / rel, npu_ir_dst / rel)
+    # Populate AscendNPU-IR as a real git repo at target_npu_ir from work_root cache.
+    cache_repo = _prepare_ascend_npu_ir_repo(ta_src, npu_ir_dst, work_root, target_npu_ir)
 
     git_env = _git_clean_env()
     for cmd in (
@@ -922,6 +1074,29 @@ def _prepare_triton_ascend_stage(source: Path, stage: Path, work_root: Path) -> 
         done = subprocess.run(cmd, cwd=str(ta_dst), env=git_env, capture_output=True, text=True)
         if done.returncode != 0:
             raise BridgeError(f'failed to initialize staged triton-ascend git tree: {done.stderr}')
+
+    ls_stage = subprocess.run(
+        ['git', 'ls-files', '--stage', ASCEND_NPU_IR_RELPATH],
+        cwd=str(ta_dst), env=git_env, capture_output=True, text=True,
+    )
+    if ls_stage.returncode != 0 or f'160000 {target_npu_ir}' not in ls_stage.stdout:
+        raise BridgeError(
+            f'staged triton-ascend missing 160000 gitlink for {ASCEND_NPU_IR_RELPATH} @ {target_npu_ir}: '
+            f'{ls_stage.stdout.strip()} {ls_stage.stderr.strip()}'
+        )
+
+    # Point submodule update in staged triton-ascend strictly at local work_root cache.
+    for key, val in (
+        (f'submodule.{ASCEND_NPU_IR_RELPATH}.url', cache_repo.resolve().as_uri()),
+        (f'submodule.{ASCEND_NPU_IR_RELPATH}.active', 'true'),
+        ('protocol.file.allow', 'always'),
+    ):
+        done = subprocess.run(
+            ['git', 'config', key, val],
+            cwd=str(ta_dst), env=git_env, capture_output=True, text=True,
+        )
+        if done.returncode != 0:
+            raise BridgeError(f'failed to configure staged git {key}: {done.stderr}')
 
     # Apply upstream triton-ascend patches + repo triton-ascend.patch offline so
     # setup.py sees TA_dirty != 0 and never runs git fetch over the network.
@@ -937,15 +1112,42 @@ def _prepare_triton_ascend_stage(source: Path, stage: Path, work_root: Path) -> 
     ta_patch = source / '3rdparty' / 'triton-ascend.patch'
     if not ta_patch.is_file():
         raise BridgeError(f'missing required patch file: {ta_patch}')
-    if ta_patch.stat().st_size > 0:
+    if ta_patch.stat().st_size > 0 and _patch_has_non_submodule_hunks(ta_patch):
         done = subprocess.run(
-            ['git', 'apply', '--whitespace=fix', str(ta_patch)],
+            ['git', 'apply', '--whitespace=fix', f'--exclude={ASCEND_NPU_IR_RELPATH}', str(ta_patch)],
             cwd=str(ta_dst), env=git_env, capture_output=True, text=True,
         )
         if done.returncode != 0:
             raise BridgeError(f'failed to apply triton-ascend.patch in staging: {done.stderr}')
 
     stamp_file.write_text(digest + os.linesep, encoding='utf-8')
+
+
+def _sync_optional_stage_links(source: Path, stage: Path) -> None:
+    """Sync optional excluded 3rdparty symlink trees (ascendc-ops/catlass) into stage."""
+    for rel in OPTIONAL_STAGE_SYMLINKS:
+        src = source / rel
+        dst = stage / rel
+        if src.is_symlink():
+            raw_target = os.readlink(src)
+            target = raw_target if os.path.isabs(raw_target) else str((src.parent / raw_target).resolve())
+        elif src.is_dir():
+            target = str(src.resolve())
+        else:
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            continue
+
+        if dst.is_symlink() and os.readlink(dst) == target:
+            continue
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        elif dst.is_symlink() or dst.exists():
+            dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.symlink_to(target)
 
 
 def _prepare_stage(source: Path, work_root: Path) -> Path:
@@ -961,9 +1163,21 @@ def _prepare_stage(source: Path, work_root: Path) -> Path:
         source, stage, top_files,
         preserve_prefixes=(
             '3rdparty/triton-ascend', '3rdparty/shmem',
+            *OPTIONAL_STAGE_SYMLINKS,
             'python/build', 'python/dist', 'python/triton', 'python/triton_dist.egg-info',
         ),
     )
+    _sync_optional_stage_links(source, stage)
+
+    mtime_stamp = work_root / '.stage_mtime_policy_v2'
+    if not mtime_stamp.is_file():
+        for subtree in ('include', 'lib'):
+            subroot = stage / subtree
+            if subroot.is_dir():
+                for item in subroot.rglob('*'):
+                    if item.is_file() and not item.is_symlink():
+                        os.utime(item, None)
+        mtime_stamp.write_text('v2\n', encoding='utf-8')
 
     shmem_src = source / '3rdparty' / 'shmem'
     shmem_dst = stage / '3rdparty' / 'shmem'
@@ -1041,11 +1255,13 @@ def _probe_build_products(values: dict[str, str], stage: Path, python_exe: Path)
         'triton_root = pathlib.Path(triton.__file__).resolve().parent\n'
         'c_dir = triton_root / "_C"\n'
         'lib = c_dir / "libtriton.so"\n'
-        'opt_ok = all((c_dir / n).is_file() for n in ("triton-opt", "triton-mlir-opt"))\n'
+        'opt_ok = all((c_dir / n).is_file() for n in ("triton-opt",))\n'
         'bc_dir = triton_root / "backends" / "ascend" / "lib"\n'
         'bcs = ["megakernel_op.aic.c310.bc", "megakernel_op.aiv.c310.bc",\n'
         '       "megakernel_op.mix.aic.c310.bc", "megakernel_op.mix.aiv.c310.bc"]\n'
         'bc_paths = {n: str(bc_dir / n) for n in bcs if (bc_dir / n).is_file()}\n'
+        'ascendc_objs = sorted(bc_dir.glob("dtile_ascendc_*.c310.o"))\n'
+        'ascendc_obj_paths = {p.name: str(p) for p in ascendc_objs}\n'
         'print(json.dumps({\n'
         '  "libtriton": str(lib) if lib.is_file() else "",\n'
         '  "libtritonSize": lib.stat().st_size if lib.is_file() else 0,\n'
@@ -1055,6 +1271,8 @@ def _probe_build_products(values: dict[str, str], stage: Path, python_exe: Path)
         '  "tritonDistFile": str(triton_dist.__file__),\n'
         '  "modelBuilderImported": ModelBuilder is not None,\n'
         '  "bcPaths": bc_paths,\n'
+        '  "ascendcObjectCount": len(ascendc_objs),\n'
+        '  "ascendcObjPaths": ascendc_obj_paths,\n'
         '}))\n'
     )
     with tempfile.TemporaryDirectory(prefix='mk-npu-probe-') as tmp:
@@ -1188,6 +1406,10 @@ def build(values: dict[str, str], source: Path, timeout: float) -> tuple[int, di
             'jobs': int(jobs),
             'libtritonSha256': _sha256_file(lib_path),
             'bitcodeSha256': {k: _sha256_file(Path(v)) for k, v in sorted((probe.get('bcPaths') or {}).items())},
+            'ascendcObjectCount': len(probe.get('ascendcObjPaths') or {}),
+            'ascendcObjectsSha256': {
+                k: _sha256_file(Path(v)) for k, v in sorted((probe.get('ascendcObjPaths') or {}).items())
+            },
             'builtAt': _timestamp(),
         }
         (work_root / 'build-stamp.json').write_text(
@@ -1409,10 +1631,7 @@ def device_run(values: dict[str, str], source: Path, timeout: float) -> tuple[in
         ascend_work.mkdir(parents=True, exist_ok=True)
         triton_cache.mkdir(parents=True, exist_ok=True)
 
-        env_lines = [
-            f'export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(dev)}',
-            'export DEVICE_ID=0',
-            'export NPU_ID=0',
+        common_env_lines = [
             'export TMPDIR=' + shlex.quote(str(tmp_path)),
             'export TEMP=' + shlex.quote(str(tmp_path)),
             'export TMP=' + shlex.quote(str(tmp_path)),
@@ -1421,10 +1640,10 @@ def device_run(values: dict[str, str], source: Path, timeout: float) -> tuple[in
             'export PYTHONPATH=' + shlex.quote(str(overlay)) + ':"${PYTHONPATH:-}"',
         ]
         if bisheng_bin:
-            env_lines.append('export PATH=' + shlex.quote(bisheng_bin) + ':"$PATH"')
+            common_env_lines.append('export PATH=' + shlex.quote(bisheng_bin) + ':"$PATH"')
         if runtime_home:
-            env_lines.append('export MEGA_KERNEL_HOME=' + shlex.quote(runtime_home))
-            env_lines.append(
+            common_env_lines.append('export MEGA_KERNEL_HOME=' + shlex.quote(runtime_home))
+            common_env_lines.append(
                 'export LD_LIBRARY_PATH='
                 + shlex.quote(runtime_home)
                 + ':'
@@ -1432,8 +1651,24 @@ def device_run(values: dict[str, str], source: Path, timeout: float) -> tuple[in
                 + ':"${LD_LIBRARY_PATH:-}"'
             )
 
+        probe_env_lines = [
+            f'export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(dev)}',
+            'export DEVICE_ID=0',
+            'export NPU_ID=0',
+            *common_env_lines,
+        ]
+        if dev == '0':
+            test_env_lines = list(probe_env_lines)
+        else:
+            test_env_lines = [
+                'unset ASCEND_RT_VISIBLE_DEVICES',
+                f'export DEVICE_ID={shlex.quote(dev)}',
+                f'export NPU_ID={shlex.quote(dev)}',
+                *common_env_lines,
+            ]
+
         probe_log = tmp_path / 'probe.log'
-        probe_body = os.linesep.join(env_lines + [f'{shlex.quote(str(py))} -c {shlex.quote(DEVICE_PROBE)}'])
+        probe_body = os.linesep.join(probe_env_lines + [f'{shlex.quote(str(py))} -c {shlex.quote(DEVICE_PROBE)}'])
         with probe_log.open('w', encoding='utf-8') as log:
             probe_rc, _ = _run_shell(
                 values, probe_body, cwd=source, timeout=min(timeout, 300.0), log=log, with_cann=True
@@ -1446,7 +1681,20 @@ def device_run(values: dict[str, str], source: Path, timeout: float) -> tuple[in
                     break
                 except ValueError:
                     pass
-        if probe_rc != 0 or not probe_facts:
+        probe_ok = probe_rc == 0 and all(
+            probe_facts.get(k) is True
+            for k in (
+                'tritonDistImported',
+                'modelBuilderImported',
+                'npuAvailable',
+                'deviceCountOne',
+                'tensorOnDevice',
+                'numericalOk',
+                'synchronizeOk',
+                'deviceMemoryPositive',
+            )
+        )
+        if not probe_ok:
             sys.stderr.write(probe_log.read_text(errors='replace')[-4000:])
 
         for idx, rel_test in enumerate(tests):
@@ -1461,7 +1709,7 @@ def device_run(values: dict[str, str], source: Path, timeout: float) -> tuple[in
                 )
             else:
                 cmd = f'{shlex.quote(str(py))} {shlex.quote(rel_test)}'
-            body = os.linesep.join(env_lines + [cmd])
+            body = os.linesep.join(test_env_lines + [cmd])
             with test_log.open('w', encoding='utf-8') as log:
                 t_rc, _ = _run_shell(values, body, cwd=source, timeout=timeout, log=log, with_cann=True)
             if run_pytest:

@@ -16,7 +16,7 @@
     "engineeringCore": ">=2.0.0"
   },
   "files": {
-    "scripts/megakernel_npu_gate.py": "1f1339037f4c2078d7fc58f4d4d0363a981b055fed3e83e3020936eb5c58c135"
+    "scripts/megakernel_npu_gate.py": "50ab44d327752107431b87909e47e68ea559a3db8ca4a12f61d2ba13b29eda50"
   },
   "recipes": [
     {
