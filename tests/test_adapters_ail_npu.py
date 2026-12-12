@@ -1841,6 +1841,12 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         p6_dir = self.source / "tests" / "p6"
         p6_dir.mkdir(parents=True, exist_ok=True)
         (p6_dir / "test_p6_cpu.py").write_text("# p6 cpu\n", encoding="utf-8")
+        p7_dir = self.source / "tests" / "p7"
+        p7_dir.mkdir(parents=True, exist_ok=True)
+        (p7_dir / "test_p7_cpu.py").write_text("# p7 cpu\n", encoding="utf-8")
+        p8_dir = self.source / "tests" / "p8"
+        p8_dir.mkdir(parents=True, exist_ok=True)
+        (p8_dir / "test_p8_cpu.py").write_text("# p8 cpu\n", encoding="utf-8")
 
         trace_file = self.root / "cpu_serving_trace.jsonl"
         eng = self._make_engine()
@@ -1853,6 +1859,8 @@ class AilNpuExecutionTests(AilNpuFakeStackBase):
         self.assertIn("tests/serving", pt_ev["argv"])
         self.assertIn("tests/p5", pt_ev["argv"])
         self.assertIn("tests/p6", pt_ev["argv"])
+        self.assertIn("tests/p7", pt_ev["argv"])
+        self.assertIn("tests/p8", pt_ev["argv"])
 
         with patch.dict(
             os.environ,

@@ -1439,6 +1439,8 @@ def _run_cpu_route(values: dict[str, str], source_root: Path, timeout: float) ->
             "tests/serving",
             "tests/p5",
             "tests/p6",
+            "tests/p7",
+            "tests/p8",
         ):
             if (source_root / rel_dir).is_dir():
                 cpu_test_dirs.append(rel_dir)
